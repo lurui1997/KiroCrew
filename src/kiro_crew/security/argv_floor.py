@@ -365,6 +365,7 @@ if TYPE_CHECKING:  # every owner-defined name in _EXPORTS, for type checkers and
         _is_stored_script,
         _kill_prefix_keeps_anchor,
         _lines_read_as_typed,
+        _live_shell_text,
         _matches_self_subcommand,
         _powershell_assignment,
         _powershell_tokens,
