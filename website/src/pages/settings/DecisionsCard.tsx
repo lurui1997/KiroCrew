@@ -17,6 +17,7 @@ import {
   DECISIONS_BUCKET_PATH,
   DECISIONS_LANE_LLM,
   DECISIONS_MODEL_POINT,
+  DECISIONS_MODEL_ROUTE_JUDGE_PROVIDER_PATH,
   DECISIONS_MODEL_ROUTE_PATH,
   DECISIONS_NUDGE_WAKE_MODEL_PATH,
   DECISIONS_NUDGE_WAKE_POINT,
@@ -27,6 +28,7 @@ import {
   readDecisions,
   readModelRoute,
   readModelRouteDerive,
+  readModelRouteJudge,
   readNudgeWake,
   type DecisionPointRow,
 } from './decisionsPreview'
@@ -42,6 +44,7 @@ import {
 } from './decisionsProviderQuery'
 import { i18nT } from '../../i18n/t'
 import { fetchDashboardConfig } from '../../api/dashboardConfigQuery'
+import { LaneNote } from './DecisionsLaneNote'
 
 /**
  * One point's own settings, on a lazy boundary.
@@ -179,9 +182,10 @@ const DISCLOSED_SETTING_IDS = new Set([
 
 /**
  * Controls drawn only in one point's panel, each to the point whose panel draws it,
- * keyed as links name them: the judge point's two selects by config key (Settings
- * search) and by search id (All settings), and the model-routing point's sub-agent
- * task switch by search id. A link to any of them opens that point's panel.
+ * keyed as links name them: the wake judge's two selects and the routing judge's
+ * provider select by config key (Settings search) and search id (All settings), plus
+ * the model-routing point's sub-agent task switch by search id. A link to any of them
+ * opens that point's panel.
  */
 const SETTING_TARGET_POINT: ReadonlyMap<string, string> = new Map([
   [`key:${DECISIONS_NUDGE_WAKE_PROVIDER_PATH}`, DECISIONS_NUDGE_WAKE_POINT],
@@ -189,6 +193,8 @@ const SETTING_TARGET_POINT: ReadonlyMap<string, string> = new Map([
   ['developer.which-judge-answers', DECISIONS_NUDGE_WAKE_POINT],
   ['developer.model-for-the-small-model-judge', DECISIONS_NUDGE_WAKE_POINT],
   [SUB_AGENT_TASKS_SETTING_ID, DECISIONS_MODEL_POINT],
+  [`key:${DECISIONS_MODEL_ROUTE_JUDGE_PROVIDER_PATH}`, DECISIONS_MODEL_POINT],
+  ['developer.which-judge-rates-the-turn', DECISIONS_MODEL_POINT],
 ])
 
 /** The one notice any failed write on this card renders into. */
@@ -250,6 +256,7 @@ export function DecisionsCard() {
     if (targetedPoint) setHighlighted(targetedPoint)
   }, [targetedPoint])
   const rows = view.points
+  const modelRouteRow = rows.find(row => row.id === DECISIONS_MODEL_POINT)
   const ids = rows.map(r => r.id)
   const shown = highlighted !== null && ids.includes(highlighted) ? highlighted : (ids[0] ?? '')
   const shownRow = rows.find(r => r.id === shown)
@@ -276,6 +283,8 @@ export function DecisionsCard() {
   if (nudgeWake.llmModel && !judgeModelOptions.includes(nudgeWake.llmModel)) {
     judgeModelOptions.splice(1, 0, nudgeWake.llmModel)
   }
+  // The routing judge's provider lives in its own section beside the tier map.
+  const routeJudge = readModelRouteJudge(configQ.data)
   // The reviewed CEILING, off the keystone the switch writes. `config.json` carries
   // what the seam asks for and an agent may raise it; this is the number the gate
   // clamps to, so it is the one a reader may act on and the one the box edits.
@@ -313,10 +322,15 @@ export function DecisionsCard() {
       api.saveDecisionsScope(scope, value),
     onSettled: () => qc.invalidateQueries({ queryKey: ['decisionsConsent'] }),
   })
+  // Every Decisions config write refetches the point rows because their status reads config.
   const configMut = useMutation({
     mutationFn: ({ path, value }: { path: string; value: unknown }) =>
       api.patchConfig(path, value),
-    onSettled: () => qc.invalidateQueries({ queryKey: ['kirocrewConfig'] }),
+    onSettled: () =>
+      Promise.all([
+        qc.invalidateQueries({ queryKey: ['kirocrewConfig'] }),
+        qc.invalidateQueries({ queryKey: ['decisionsConsent'] }),
+      ]),
   })
   // The prior-conversation ceiling, on the keystone beside the switch. `enabled` is
   // omitted for the reason a scope omits it: raising a ceiling is not a review of an
@@ -432,6 +446,12 @@ export function DecisionsCard() {
     jev: i18nT('pages.developer.featurePreviewsTab.decisions_judge_provider_jev'),
     llm: i18nT('pages.developer.featurePreviewsTab.decisions_judge_provider_llm'),
   }
+  // The routing judge's labels. Its own set with no `auto` entry: at this point
+  // `auto` is the decision model, so the picker shows it as that option.
+  const ROUTE_PROVIDER_LABEL: Record<string, string> = {
+    jev: i18nT('pages.developer.featurePreviewsTab.decisions_route_judge_provider_jev'),
+    llm: i18nT('pages.developer.featurePreviewsTab.decisions_route_judge_provider_llm'),
+  }
   const inheritLabel = i18nT('pages.developer.featurePreviewsTab.decisions_tier_inherit')
   // The judge's own word for INHERIT. The tier label above says the SESSION's model,
   // which is what a tier's empty value keeps; the judge's empty value resolves the
@@ -455,6 +475,12 @@ export function DecisionsCard() {
   }
 
   const nameOf = (id: string) => POINT_NAME[id] ?? id
+  // The model-routing line quotes the picker entry the chat shows, and the picker
+  // labels that entry from the same row lane (`jevRoute.ts`), so the two agree.
+  const whatOf = (row: DecisionPointRow) =>
+    row.id === DECISIONS_MODEL_POINT && row.lane === DECISIONS_LANE_LLM
+      ? i18nT('pages.developer.featurePreviewsTab.decisions_what_model_route_small_model')
+      : (POINT_WHAT[row.id] ?? row.id)
   // An unknown status reads as OFF: the fail-closed direction, since the alternative
   // is claiming a point runs on a word this build cannot read. The judge row is the
   // one row whose ACTIVE has two meanings, and the generic word is a contradiction
@@ -467,12 +493,10 @@ export function DecisionsCard() {
   // register -- so deriving it from the switch would print the generic word over a
   // small-model judge for the default provider.
   const statusWord = (row: DecisionPointRow) => {
-    if (
-      row.id === DECISIONS_NUDGE_WAKE_POINT &&
-      row.status === POINT_ACTIVE &&
-      row.lane === DECISIONS_LANE_LLM
-    ) {
-      return smallModelJudgeWord
+    if (row.status === POINT_ACTIVE && row.lane === DECISIONS_LANE_LLM) {
+      if (row.id === DECISIONS_NUDGE_WAKE_POINT || row.id === DECISIONS_MODEL_POINT) {
+        return smallModelJudgeWord
+      }
     }
     return STATUS_WORD[row.status] ?? offWord
   }
@@ -607,6 +631,10 @@ export function DecisionsCard() {
             ? i18nT('pages.developer.featurePreviewsTab.decisions_egress_local')
             : i18nT('pages.developer.featurePreviewsTab.decisions_egress')}
       </p>
+      <LaneNote
+        lane={modelRouteRow?.lane ?? null}
+        note={i18nT('pages.developer.featurePreviewsTab.decisions_route_judge_lane_note')}
+      />
       {/* The sampling share, stated in BOTH switch states and OUTSIDE the disclosure.
         * The decisions module spec under docs/system-specs/modules pins it there: the
         * shipped default is 100, so "every session" is what a reader is agreeing to, and
@@ -937,7 +965,7 @@ export function DecisionsCard() {
               {rows.map(row => (
                 <p key={row.id} id={pointStatusId(row.id)}>
                   {i18nT('pages.developer.featurePreviewsTab.decisions_point_status_sentence', {
-                    what: POINT_WHAT[row.id] ?? row.id,
+                    what: whatOf(row),
                     status: statusWord(row),
                   })}
                 </p>
@@ -958,7 +986,7 @@ export function DecisionsCard() {
                   <DecisionsPointPanel
                     row={shownRow}
                     name={nameOf(shownRow.id)}
-                    what={POINT_WHAT[shownRow.id] ?? shownRow.id}
+                    what={whatOf(shownRow)}
                     scopeLabel={shownRow.needsScope ? SCOPE_LABEL[shownRow.needsScope] : undefined}
                     scopeDescription={
                       shownRow.needsScope ? SCOPE_DESC[shownRow.needsScope] : undefined
@@ -1009,6 +1037,11 @@ export function DecisionsCard() {
                     }
                     onJudgeModelChange={value =>
                       configMut.mutate({ path: DECISIONS_NUDGE_WAKE_MODEL_PATH, value })
+                    }
+                    routeJudgeProvider={routeJudge.provider}
+                    routeProviderLabel={ROUTE_PROVIDER_LABEL}
+                    onRouteJudgeProviderChange={value =>
+                      configMut.mutate({ path: DECISIONS_MODEL_ROUTE_JUDGE_PROVIDER_PATH, value })
                     }
                   />
                 </Suspense>

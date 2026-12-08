@@ -313,7 +313,12 @@ describe('comment Submit follows the busy-send mode', { timeout: 20_000 }, () =>
     setMode('auto')
     cfg.decisions = true
     let grant!: () => void
-    vi.mocked(api.getDecisionsConsent).mockImplementationOnce(() => new Promise(resolve => { grant = () => resolve({ permits: true }) }))
+    // Only the gateway-wide read (no session key) carries the Auto mode; the
+    // pickers' per-session reads answer at once.
+    const held = new Promise<{ permits: boolean }>(resolve => { grant = () => resolve({ permits: true }) })
+    vi.mocked(api.getDecisionsConsent).mockImplementation(sessionKey => (
+      sessionKey ? Promise.resolve({ permits: true }) : held
+    ) as ReturnType<typeof api.getDecisionsConsent>)
     const { input } = await renderChat({ subagentsRunning: false, turnRunning: true })
     fireEvent.change(input, { target: { value: 'draft' } })
     await waitFor(() => expect(screen.getByTestId('busy-send-button').getAttribute('data-mode')).toBe('steer'))

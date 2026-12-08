@@ -426,7 +426,7 @@ NON_EGRESS_REDACTION_MODULES: frozenset[str] = frozenset(
         # when what covers it is refusal; a partially redacted payload is still
         # derived from a credential, and a judge's answer over redacted state
         # would be logged as if it had judged the real thing.
-        "decisions/gate.py",
+        "decisions/scrub.py",
         # Capture-side, not egress: the opt-in frame recorder scrubs a raw ACP
         # frame as it WRITES it to a local file, so a credential never lands in
         # a recording the operator may later commit to the replay corpus. There

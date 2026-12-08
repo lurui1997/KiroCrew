@@ -55,6 +55,9 @@ import { SETTINGS_REGISTRY } from '../../components/commandPalette/settingsRegis
  */
 const HOSTED_KEY_DRAWS = namedCeiling('HOSTED_KEY_DRAWS', 5000)
 
+/** Ceiling for the lazy `DecisionsPointPanel` to replace its Suspense fallback. */
+const POINT_PANEL_DRAWS = () => namedCeiling('POINT_PANEL_DRAWS', 5000)
+
 /** An older gateway has no consent route: the client rejects with a 404. */
 const notFound = () => Object.assign(new Error('Not Found'), { status: 404 })
 
@@ -801,6 +804,29 @@ describe('Decisions preview card', () => {
     expect(panelText).toContain('switch above does not govern it')
   })
 
+  it('keeps the judge lane note on a nudge.wake row that names the small model while off', async () => {
+    // Only model.route withholds its note on an Off row; the wake judge's note is drawn
+    // whenever its row names the small-model lane.
+    stubGateway(
+      {
+        enabled: false,
+        points: pointsOf(false, false, false, false, 'llm').map(row =>
+          row.id === 'nudge.wake' ? { ...row, status: 'off' } : row,
+        ),
+      },
+      { decisions: { bucket: 100, nudge_wake: { provider: 'llm', llm_model: '' } } },
+    )
+    renderSection()
+    await waitFor(() => {
+      expect(pointRow('Quiet check-ins: wake or skip')).toBeInTheDocument()
+    })
+    openPoint('Quiet check-ins: wake or skip')
+    await waitFor(() => {
+      expect(screen.getByText('Which judge answers')).toBeInTheDocument()
+    }, POINT_PANEL_DRAWS())
+    expect(screen.getByRole('tabpanel').textContent ?? '').toContain('switch above does not govern it')
+  })
+
   it('opens the judge point when a link asks for its provider or model', async () => {
     // Settings search links each select by its config key, All settings by its
     // search id; both are drawn only in the judge point's panel, so it must open.
@@ -970,10 +996,12 @@ describe('Decisions preview card', () => {
     const patch = vi.spyOn(api, 'patchConfig').mockResolvedValue({} as never)
     const save = vi.spyOn(api, 'saveDecisionsConsent')
     stubGateway({ enabled: true }, { decisions: { bucket: 100 } })
+    const consent = vi.mocked(api.getDecisionsConsent)
     renderSection()
     await waitFor(() => {
       expect(document.querySelector('input[type="range"]')).not.toBeNull()
     })
+    const consentReadsBefore = consent.mock.calls.length
     const slider = document.querySelector('input[type="range"]') as HTMLInputElement
     // Through `fireEvent.change`, not a raw dispatch: React tracks the previous value
     // on the node itself, so setting `.value` by hand and dispatching leaves the
@@ -982,6 +1010,9 @@ describe('Decisions preview card', () => {
     fireEvent.pointerUp(slider)
     await waitFor(() => {
       expect(patch).toHaveBeenCalledWith('decisions.bucket', 40)
+    })
+    await waitFor(() => {
+      expect(consent.mock.calls.length).toBeGreaterThan(consentReadsBefore)
     })
     // The keystone is untouched: narrowing a share is not a consent decision.
     expect(save).not.toHaveBeenCalled()

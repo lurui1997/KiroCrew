@@ -3258,6 +3258,18 @@ export const SETTINGS_REGISTRY: SettingEntry[] =
     "configKey": "decisions.nudge_wake.provider"
   },
   {
+    "id": "developer.which-judge-rates-the-turn",
+    "label": "Which judge rates the turn",
+    "labelKey": "pages.developer.featurePreviewsTab.decisions_route_judge_provider",
+    "tab": "developer",
+    "type": "select",
+    "occurrence": 1,
+    "params": {
+      "sub": "feature-previews"
+    },
+    "configKey": "decisions.model_route_judge.provider"
+  },
+  {
     "id": "developer.worker-status-under-the-reply",
     "label": "Worker status under the reply",
     "labelKey": "pages.developer.featurePreviewsTab.crew_reply_status",

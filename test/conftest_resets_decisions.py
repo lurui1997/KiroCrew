@@ -13,6 +13,27 @@ from conftest_guards import per_test_guard
 
 
 @per_test_guard
+def _fresh_decision_scope_warnings():
+    """No request scope warned about yet.
+
+    ``scopes._unscoped_warned`` records the first missing-scope warning per point.
+    Clear it in place because ``gate`` re-exports the same set object. Looked up,
+    not imported, so a test that never reaches the decision gate pays no import.
+    """
+
+    def clear():
+        module = sys.modules.get("kiro_crew.decisions.scopes")
+        if module is not None:
+            module._unscoped_warned.clear()
+
+    clear()
+    try:
+        yield
+    finally:
+        clear()
+
+
+@per_test_guard
 def _fresh_decision_provider_error_warnings():
     """No provider failure warned about yet: ``gate._provider_error_warned`` logs the
     first failure per point and exception class at WARNING and repeats at INFO, so a

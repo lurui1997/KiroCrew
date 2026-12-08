@@ -900,6 +900,7 @@ class TestScrub:
         sees, the same credential-bearing question reaches the provider. So the
         green of the test above is load-bearing on the criteria line, not incidental
         to the prompt or options -- which are clean here."""
+        from kiro_crew.decisions import scrub as scrub_mod
         from kiro_crew.decisions import types as types_mod
 
         real_question_texts = types_mod.question_texts
@@ -911,8 +912,8 @@ class TestScrub:
                 return [t for t in texts if t not in dropped]
             return texts
 
-        # ``gate`` imports ``question_texts`` by name, so patch where it is bound.
-        monkeypatch.setattr(gate_mod, "question_texts", _without_criteria)
+        # ``scrub`` imports ``question_texts`` by name, so patch where it is bound.
+        monkeypatch.setattr(scrub_mod, "question_texts", _without_criteria)
         oracle = install_impl(_RecordingOracle(value="fine"))
         questions = [
             Choice(
@@ -1663,7 +1664,7 @@ class TestDecisionLists:
 
         monkeypatch.setattr(capability, "targets_denied", _spy)
         assert gate_mod._targets_denied(_config(), None, POINT, "m", gate_mod.LANE_LLM) is False
-        assert seen == [{"point": POINT, "model": None, "endpoint": None}]
+        assert seen == [{"point": POINT, "model": None, "endpoint": None, "audit": True}]
 
     def test_an_error_in_the_check_denies(self, monkeypatch):
         from kiro_crew.decisions import capability

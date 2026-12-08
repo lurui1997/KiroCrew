@@ -17,6 +17,10 @@ export interface DecisionsConsentData {
   endpoint: string
   configured_endpoint: string
   permits: boolean
+  /** Whether the effective session for the slot supplied to the GET is inside
+   *  `decisions.bucket`. Absent on an older gateway, or false when the slot was
+   *  absent or unknown. */
+  session_sampled?: boolean
   /** The administrator's policy refuses the configured model, which is why `permits`
    *  is false: not a moved address. Absent on an older gateway. */
   withdrawn?: boolean
@@ -95,10 +99,19 @@ export interface DecisionPointData {
    * server-side so the row and the gate cannot disagree.
    */
   status: string
+  /** The oracle lane a two-lane row would answer on; absent when the row names none. */
+  lane?: string
+  /** The small-model lane's background runtime backend, as a chat slot reports it. */
+  backend?: string
 }
 
-/** Which side of a logged decision a reader's verdict is about. */
-export type DecisionFeedbackSide = 'jev' | 'baseline'
+/**
+ * Which side of a logged decision a reader's verdict is about. `jev` and
+ * `baseline` are the two arms of a compared decision; `llm` is the small-model
+ * lane's answer on `model.route`, filed apart from Jev's because it rates a
+ * different judge.
+ */
+export type DecisionFeedbackSide = 'jev' | 'baseline' | 'llm'
 
 /** A reader's verdict on one side. `null` retracts an earlier one. */
 export type DecisionVerdictValue = 'right' | 'wrong' | null
@@ -242,7 +255,11 @@ export function createDecisionsEndpoints({ get, post, put, del, j }: ClientTrans
     // Decision-seam consent (Settings > Developer > Feature Previews). The switch
     // is a KEYSTONE, not a config path: see decisionsPreview.ts. The PUT returns
     // the state written so the card re-renders from server truth.
-    getDecisionsConsent: () => get('/api/decisions/consent').then(j) as Promise<DecisionsConsentData>,
+    getDecisionsConsent: (slot?: string) => get(
+      slot
+        ? `/api/decisions/consent?slot=${encodeURIComponent(slot)}`
+        : '/api/decisions/consent',
+    ).then(j) as Promise<DecisionsConsentData>,
     // Which System One server the seam asks, and the local presets on offer.
     getDecisionsProvider: () => get('/api/decisions/provider').then(j) as Promise<DecisionsProviderData>,
     // What the gateway is doing with its local model. Polled while a model is being

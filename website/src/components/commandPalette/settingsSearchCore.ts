@@ -116,13 +116,15 @@ export const DECISIONS_SETTING_IDS: ReadonlySet<string> = new Set([
   SUB_AGENT_TASKS_SETTING_ID,
   'developer.also-send-the-conversation-and-tool-call-inputs-so-jev-can-score-compaction',
   'developer.also-send-snippets-of-recalled-memories-so-jev-can-drop-the-ones-that-do-not-help',
-  // The judge provider and model selects in `DecisionsPointPanel.tsx`, the card's
-  // detail half. The point panel only mounts when the card is rendered, so the
-  // ceiling that withdraws the card also withdraws these -- a search hit here would
-  // navigate to a section where neither the card nor the point panel is present.
-  // `settingsSearchGovernance.test.ts` asserts the extractor finds them in that file.
+  // The wake judge's provider and model selects and the routing judge's provider
+  // select in `DecisionsPointPanel.tsx`, the card's detail half. The point panel
+  // only mounts when the card is rendered, so the ceiling that withdraws the card
+  // also withdraws these. A search hit here would navigate to a section where neither
+  // the card nor the point panel is present. `settingsSearchGovernance.test.ts`
+  // asserts the extractor finds them in that file.
   'developer.which-judge-answers',
   'developer.model-for-the-small-model-judge',
+  'developer.which-judge-rates-the-turn',
   // The browser point's screenshot switch, also in `DecisionsPointPanel.tsx`.
   'developer.also-send-screenshots-of-the-agent-s-browser-tab',
 ])

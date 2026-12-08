@@ -674,7 +674,7 @@ export default function ChatPane({
   const { projectGit, projectGitError, projectBranch } = useProjectGit(paneSlot?.project ?? '')
   const {
     installedAgents, displayAgents, agentChoices, defaultAgent, paneAgentName, queryClient, navigate, agentDD, selectionCapabilitiesQ, codexPairModels,
-    jevRouteOn, modelDD, anchorAgentBtn, anchorModelBtn, shownModel, effortSupported, defaultEffort, effectiveEffort, effortNotOffered,
+    jevRouteOn, modelJevRouteJudge, modelDD, anchorAgentBtn, anchorModelBtn, shownModel, effortSupported, defaultEffort, effectiveEffort, effortNotOffered,
     chipDefault, modelMarker,
   } = pickerModels
   const appControls = useChatPaneSessionControls(slotKey, paneSlot, appSessionControls, installedAgents)
@@ -1727,6 +1727,7 @@ export default function ChatPane({
           // See ComposerDockView: the slot's RAW model, because `shownModel` substitutes
           // the served id and would hide every routed turn.
           modelIsJevRouted={jevRouteOn && isUnpinnedModel(paneSlot?.model)}
+          modelJevRouteJudge={modelJevRouteJudge}
           harnessBackend={selectionCapabilitiesQ.data?.models_backend}
           contextPct={contextPct ?? 0}
           contextUnknown={contextPct === undefined && contextTokens?.used == null}

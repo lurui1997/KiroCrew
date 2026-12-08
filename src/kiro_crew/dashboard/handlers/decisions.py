@@ -61,6 +61,11 @@ import logging
 from aiohttp import web
 
 from kiro_crew.dashboard.handlers._shared import _owner_denial_response
+from kiro_crew.dashboard.handlers.decisions_rows import (
+    _bg_shared_backend,
+    _route_lane_sends,
+    _session_in_sample,
+)
 from kiro_crew.dashboard.handlers.source_providers import is_owner_dashboard_request
 from kiro_crew.loop_lock import LoopBoundLock
 
@@ -186,18 +191,14 @@ def _sampling_admits_anybody() -> bool:
         return False
 
 
-def _judge_lane(jev_armed: bool) -> str:
-    """Which lane :data:`gate.JUDGE_POINT` would use, per the gate. Never raises.
+def _point_lane(name: str, jev_armed: bool) -> str:
+    """Which lane the two-lane point *name* would use, per the gate. Never raises.
 
-    Its own helper beside :func:`_sampling_admits_anybody` and for the same reason:
-    one synchronous ``config.json`` read, on the worker thread both routes already
-    reach ``_points`` through.
-
-    The RULE is not restated here. ``gate.judge_lane`` owns it -- including that
+    The RULE is not restated here. ``gate.point_lane`` owns it -- including that
     ``auto`` resolves against Jev being ARMED rather than merely consented, and that an
     unknown provider name reads as ``auto`` -- so the lane this row names is the lane
     the oracle is built from. *jev_armed* is that arming, already resolved by the
-    caller against the keystone and this point's own scope.
+    caller against the keystone and the point's own scope.
 
     Anything unreadable resolves to the Jev lane, which the normal keystone rule then
     judges: a config this handler could not parse must not be what reports a
@@ -206,7 +207,7 @@ def _judge_lane(jev_armed: bool) -> str:
     from kiro_crew.decisions import gate as _gate
 
     try:
-        return str(_gate.judge_lane(endpoint_consented=jev_armed) or _gate.LANE_JEV)
+        return str(_gate.point_lane(name, endpoint_consented=jev_armed) or _gate.LANE_JEV)
     except Exception:
         logger.debug("decisions: judge lane unreadable; judging the row on the keystone")
         return _gate.LANE_JEV
@@ -231,7 +232,12 @@ def _llm_lane_available() -> bool:
 
 
 def _points(
-    state: dict, *, permits: bool, denied: bool = False, judge_denied: bool | None = None
+    state: dict,
+    *,
+    permits: bool,
+    denied: bool = False,
+    judge_denied: bool | None = None,
+    background_backend: str | None = None,
 ) -> list[dict]:
     """One row per decision point this build ships, for the card's overview list.
 
@@ -269,10 +275,19 @@ def _points(
     reads it: a point with no registered scope has no grant to run that lane on. The
     sampled share binds all three.
 
-    *judge_denied* is the ceiling the judge's LLM lane obeys: the row alone, never the
+    ``model.route`` has two providers too. Its endpoint lane repeats the keystone
+    terms the send path checks before governance, including that a local preset is
+    serving; its small-model lane runs only when the owner pinned it AND the keystone
+    is switched on AND *background_backend* names a shared runtime. Both lanes
+    require the fleet ``points`` list to admit the point; this presentation read
+    asks without an audit row. The row carries that backend as a chat slot reports
+    it, so a chat can apply the runner's same-backend rule before it offers routing.
+    ``auto`` without consent runs neither, so that row is ``off`` and names no lane.
+
+    *judge_denied* is the ceiling every LLM lane obeys: the row alone, never the
     configured model's ``providers`` entry, because that lane sends to the provider the
     owner's sessions use, not to the configured decision model
-    (``gate._judge_authority``). ``None`` reads it as *denied*.
+    (``gate._lane_authority``). ``None`` reads it as *denied*.
     """
     from kiro_crew.computer_use.desktop_agent import addressed as _addressed
     from kiro_crew.decisions import consent
@@ -297,16 +312,10 @@ def _points(
         # From the gate's own scope map, so a point that gains a scope is listed with
         # it and needs no edit here or in the card.
         scope = _gate.POINT_SCOPE_KEYS.get(name)
-        # The judge is the one point with TWO providers, so its row cannot be read off
-        # the keystone alone: it has to name the lane that would actually run. Its LLM
-        # lane sends to the model provider the owner's sessions already use, which is
-        # why it needs neither the endpoint consent nor this point's scope -- only a
-        # runner to call -- so a row reporting ``off`` while that lane is answering is
-        # a row describing a state that is not happening. ``auto`` is the case that
-        # makes this more than one branch: ``_judge_authority`` sends it to the small
-        # model whenever Jev is not armed, so it is active on EITHER lane being able to
-        # answer. The sampled share still binds all three, exactly as it binds every
-        # other row: at a share of zero no session is asked, whatever the provider says.
+        lane_point = _gate.LANE_POINTS.get(name)
+        owner_gated = lane_point is not None and lane_point.llm_owner_gated
+        # A two-lane point's row names the lane that would actually run (see the
+        # docstring); the sampled share binds every lane of it, as it binds every row.
         if name == _gate.JUDGE_POINT:
             # NOT the generic rule one branch down, and the difference is the whole
             # point: there, no registered scope means none is NEEDED, which is right
@@ -322,7 +331,7 @@ def _points(
             # resolves against Jev being ARMED, so a row deriving the lane on its own
             # could name one the gate does not use. The lane travels to the card on this
             # row, so the word on screen and the oracle that answers come from one read.
-            lane = _judge_lane(jev_armed)
+            lane = _point_lane(name, jev_armed)
             # The FLEET ceiling binds both lanes, which is why it is read here and not
             # folded into ``permits``: a managed install that pinned
             # ``capabilities.decisions`` off withdrew the seam rather than one
@@ -352,6 +361,22 @@ def _points(
                     status = _POINT_NEEDS_SCOPE
                 else:
                     status = _POINT_OFF
+        elif owner_gated:
+            lane = _point_lane(name, permits)
+            sends = _route_lane_sends(
+                name,
+                lane,
+                state,
+                denied=denied,
+                llm_denied=llm_lane_denied,
+            )
+            if lane == _gate.LANE_LLM:
+                # The background backend is the gateway-wide condition the runner
+                # compares against each asking session before it acquires anything.
+                armed = _llm_lane_available() and background_backend is not None
+                status = _POINT_ACTIVE if sampled and armed and sends else _POINT_OFF
+            else:
+                status = _POINT_ACTIVE if sampled and sends else _POINT_OFF
         elif not permits or not sampled:
             status = _POINT_OFF
         elif scope is not None and not granted.get(scope, False):
@@ -373,19 +398,23 @@ def _points(
                 # Paths the card prints as a pointer rather than offering a control
             }
         )
-        # On the ONE row that has two of them, so the card's status word can name the
-        # lane that would answer instead of re-deriving it from the switch: the card
-        # holds no scope reader for a point whose scope this build does not register,
-        # so a frontend deriving this would report the Jev lane for an ``auto`` judge
-        # the gate sends to the small model. A field on the single row that has one,
-        # like the pointer sentence below it, rather than a registry a second case
-        # would earn.
-        if name == _gate.JUDGE_POINT:
+        # On the two-lane rows, so the card's status word names the lane that would
+        # answer instead of re-deriving it: the card holds no scope reader for a point
+        # whose scope this build does not register.
+        if name == _gate.JUDGE_POINT or (owner_gated and (lane == _gate.LANE_LLM or permits)):
             rows[-1]["lane"] = lane
+        if owner_gated and lane == _gate.LANE_LLM and background_backend is not None:
+            rows[-1]["backend"] = background_backend
     return rows
 
 
-def _payload(state: dict, *, denied: bool, judge_denied: bool | None = None) -> dict:
+def _payload(
+    state: dict,
+    *,
+    denied: bool,
+    judge_denied: bool | None = None,
+    background_backend: str | None = None,
+) -> dict:
     """What both verbs return: the keystone and the endpoint config names now.
 
     *denied* subtracts from ``permits``, the effective answer a caller acts on, and is
@@ -458,7 +487,13 @@ def _payload(state: dict, *, denied: bool, judge_denied: bool | None = None) -> 
         # rather than on a route of its own because the card reads this payload
         # already and a point's status is a function of the same keystone: a second
         # endpoint would be a second read that could answer differently.
-        "points": _points(state, permits=permits, denied=denied, judge_denied=judge_denied),
+        "points": _points(
+            state,
+            permits=permits,
+            denied=denied,
+            judge_denied=judge_denied,
+            background_backend=background_backend,
+        ),
     }
 
 
@@ -490,7 +525,7 @@ def _seam_withdrawn() -> bool:
 def _judge_withdrawn() -> bool:
     """Whether governance withdraws the judge's LLM lane. Filesystem IO.
 
-    The row alone, as ``gate._judge_authority`` asks it: that lane sends to the provider
+    The row alone, as ``gate._lane_authority`` asks it: that lane sends to the provider
     the owner's sessions use, so the configured model's ``providers`` entry does not
     bind it, and a refusal of that model must not report the judge as off.
     """
@@ -534,8 +569,16 @@ async def api_decisions_consent_get(request: web.Request) -> web.Response:
     # ``denied`` above is the owner gate's refusal, a different decision.
     withdrawn = await asyncio.to_thread(_seam_withdrawn)
     judge_withdrawn = await asyncio.to_thread(_judge_withdrawn)
+    background_backend = await asyncio.to_thread(_bg_shared_backend, request)
     payload = await asyncio.to_thread(
-        _payload, state, denied=withdrawn, judge_denied=judge_withdrawn
+        _payload,
+        state,
+        denied=withdrawn,
+        judge_denied=judge_withdrawn,
+        background_backend=background_backend,
+    )
+    payload["session_sampled"] = await asyncio.to_thread(
+        _session_in_sample, request, request.query.get("slot")
     )
     # Read audited too: WHO learned whether the owner's messages leave the machine
     # is itself a fact an auditor needs, and it pairs with the denied-read row so
@@ -963,19 +1006,27 @@ async def api_decisions_consent_put(request: web.Request) -> web.Response:
         ),
     )
     judge_withdrawn = await asyncio.to_thread(_judge_withdrawn)
+    background_backend = await asyncio.to_thread(_bg_shared_backend, request)
     return web.json_response(
-        await asyncio.to_thread(_payload, state, denied=withdrawn, judge_denied=judge_withdrawn)
+        await asyncio.to_thread(
+            _payload,
+            state,
+            denied=withdrawn,
+            judge_denied=judge_withdrawn,
+            background_backend=background_backend,
+        )
     )
 
 
 async def api_decisions_feedback(request: web.Request) -> web.Response:
     """POST /api/decisions/feedback -- record one verdict about one turn.
 
-    Body: ``{"turn_id": str, "verdict": "right"|"wrong"|null, "side": "jev"|"baseline"}``.
-    ``verdict: null`` is a real value and means the person TOOK BACK an earlier
-    verdict, which the log has to be able to say; ``side`` names which of the two
-    answers the verdict is about and is required for every verdict, including a
-    cleared one, because a row that names no side names no decision.
+    Body: ``{"turn_id": str, "verdict": "right"|"wrong"|null, "side":
+    "jev"|"baseline"|"llm"}``. ``verdict: null`` is a real value and means the
+    person TOOK BACK an earlier verdict, which the log has to be able to say;
+    ``side`` names which answer the verdict is about (``llm`` is the small-model
+    lane's answer on ``model.route``) and is required for every verdict, including
+    a cleared one, because a row that names no side names no decision.
 
     Writes exactly one APPENDED row and never touches an existing one. A verdict
     is a second event about the turn, not a correction of the row that recorded
@@ -1054,7 +1105,7 @@ async def api_decisions_feedback(request: web.Request) -> web.Response:
             {
                 "error": (
                     'body must be {"turn_id": str, "verdict": "right"|"wrong"|null, '
-                    '"side": "jev"|"baseline"}'
+                    '"side": "jev"|"baseline"|"llm"}'
                 ),
                 "code": _CODE_FEEDBACK_INVALID_BODY,
             },
