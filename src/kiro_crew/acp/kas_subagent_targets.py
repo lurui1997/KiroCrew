@@ -95,6 +95,7 @@ from kiro_crew.acp.kas_target_hooks import (
     OwnHooks,
     declared_hooks,
     hooks_left_out,
+    one_profile_snapshot,
     session_cover,
     session_hooks,
     unfired_under,
@@ -480,6 +481,7 @@ def audit_subagent_policy(operation: str, agent_id: str, what: str) -> None:
         logger.debug("SEL audit unavailable for a KAS sub-agent rule", exc_info=True)
 
 
+@one_profile_snapshot
 def project_subagent_targets(
     parent: str,
     parent_spec: dict[str, Any],
@@ -1015,7 +1017,8 @@ def _project_target(
     ) as exc:
         logger.warning("sub-agent %r is not registered for this session: %s", name, exc)
         return _UNUSABLE
-    own = declared_hooks(name, spec, folder=prompt_dir, session_key=session_key)
+    checkout = str(work_dir) if work_dir else None
+    own = declared_hooks(name, spec, folder=prompt_dir, session_key=session_key, checkout=checkout)
     left_out = hooks_left_out(own, cover)
     if declared_out is not None and not left_out:
         declared_out[name] = own

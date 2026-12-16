@@ -19,6 +19,7 @@ isolation pins them.
 
 from __future__ import annotations
 
+import logging
 import os
 import re
 import shlex
@@ -352,6 +353,12 @@ _KAS_DOCUMENT_FIELD_LIMITS: tuple[tuple[str, int], ...] = (
 _document_audit_muted: ContextVar[bool] = ContextVar(
     "kiro_hooks_document_audit_muted", default=False
 )
+
+
+# Set only by :func:`host_hook_keys`, which re-runs the install merge each turn: the
+# install pass already logged and audited what it meets.
+host_scan_muted: ContextVar[bool] = ContextVar("kiro_hooks_host_scan_muted", default=False)
+logging.getLogger("kiro_crew.agent").addFilter(lambda _record: not host_scan_muted.get())
 
 
 def _document_warning(msg: str, *args: object) -> None:
@@ -1612,6 +1619,34 @@ def resolve_kiro_hooks_dir(agent_cfg: dict, *, audit: bool = True) -> Path:
     # swapped between this resolve() and a later one, bypassing the HOME
     # containment check just performed.
     return resolved
+
+
+def host_hook_keys() -> frozenset[tuple[str, str, str]]:
+    """``(event, command, matcher)``, every command spelling, of each hook
+    :func:`_apply_user_kiro_hooks` copies into a spec, read by running that merge on an
+    empty spec, so its own file checks and spellings pick them. The event is the spec's
+    camelCase key; only a tool event keeps its matcher, as the spec's hooks do."""
+    config: dict = {}
+    token = host_scan_muted.set(True)
+    try:
+        _apply_user_kiro_hooks(config, agent_mod._load_crew_config(agent_mod._mc_config_path()))
+    finally:
+        host_scan_muted.reset(token)
+    keys = set()
+    for event, entries in config.get("hooks", {}).items():
+        for e in entries if isinstance(entries, list) else ():
+            command, matcher = e.get("command"), e.get("matcher")
+            if not isinstance(command, str):
+                continue
+            raw = _spec_hook_script(command)
+            if not platform_compat.IS_WINDOWS:
+                words = shlex.split(raw)
+                raw = words[0] if len(words) == 1 else raw
+            if event not in ("preToolUse", "postToolUse") or not isinstance(matcher, str):
+                matcher = ""
+            for spelling in (command, raw, _spec_hook_command(raw)):
+                keys.add((event, spelling, matcher))
+    return frozenset(keys)
 
 
 def _apply_user_kiro_hooks(config: dict, mc_cfg: dict) -> None:
