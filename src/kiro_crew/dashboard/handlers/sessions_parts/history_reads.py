@@ -720,6 +720,7 @@ def _search_excluding_incognito(
                 if snippet and added and not same_chat(log, row):
                     snippet = WITHHELD
         except HistoryLockTimeout:
+            out.held.append(key)
             continue
         if snippet:
             row["snippet"] = snippet

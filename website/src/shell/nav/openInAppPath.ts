@@ -22,6 +22,10 @@ import { useIsCurrentUrl, useMayLeaveForNavigation } from '../../components/Navi
  * ChatPage only while it MOUNTS, so from an already-open /chat a bare navigate
  * would surface the dashboard with the previous session still on screen.
  *
+ * A session link with `live=<identity>` (the desktop agent's `open_in_app`) only opens that
+ * very conversation while it is open: once the person closed it, or its key holds another
+ * one, it is said to be closed, never brought back.
+ *
  * Every other path asks the page on screen first, like a sidebar click. A path
  * that is the address already on screen (pathname AND query, `useIsCurrentUrl`)
  * unmounts nothing, so it is not asked about, as the sidebar does not ask.
@@ -52,15 +56,18 @@ export function useOpenInAppPath(): (path: string) => void {
       // disk, so it is resumed as a closed-session chip does: probe the one key
       // and tell a failed lookup from a confirmed deletion.
       const switchOrResume = (key: string) => {
+        const live = new URLSearchParams(path.split('?')[1]).get('live') ?? ''
+        const liveOnly = live !== ''
         const closedKey = sessionKeyFrom(key)
-        const switching = dispatch(switchSlot({ key, announceOnMissing: true, quietOnMissing: closedKey !== null, leaveSplit: true, pick: true }))
+        const switching = dispatch(switchSlot({ key, announceOnMissing: true, quietOnMissing: closedKey !== null || liveOnly, leaveSplit: true, pick: true, ...(liveOnly ? { identity: live } : {}) }))
         // Taken once the link's own switch has started, so that pick is the baseline.
         const noLater = noLaterPick(appStore.getState)
         void switching.then(action => {
-          if (!closedKey || !switchSlot.rejected.match(action) || !action.payload || !isMissingSlotError(action.payload)) return
+          if ((!closedKey && !liveOnly) || !switchSlot.rejected.match(action) || !action.payload || !isMissingSlotError(action.payload)) return
           // A later pick supersedes the link. The chat page's own moves do not.
           if (!noLater()) return
           const showActionError = (message: string) => { dispatch(setAgentSwitchNotice({ message, error: true })) }
+          if (liveOnly || !closedKey) { showActionError(i18nT('store.chatSlice.session_closed_find_in_older_sessions')); return }
           void openClosedSession({ key: closedKey, title: closedKey, leaveSplit: true }, dispatch, showActionError, noLater).then(outcome => {
             if (outcome === 'failed' && noLater()) {
               showActionError(i18nT('components.markdownRenderer.closed_session_open_failed', { name: closedKey }))

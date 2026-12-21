@@ -53,6 +53,20 @@ describe('switchSlot on a chat with a reply marked unread', () => {
     expect(unreadSlots).not.toContain('slot-a')
   })
 
+  it('touches the mark of a switch that names a conversation only once the read confirmed it', async () => {
+    const read = api.chatSlotDetail as ReturnType<typeof vi.fn>
+    const store = await storeWithOpenChat()
+    store.dispatch(markSlotUnreadFrom(MARK))
+    const page = await read()
+    read.mockRejectedValueOnce(Object.assign(new Error('not found'), { status: 404 }))
+    await store.dispatch(switchSlot({ key: 'slot-a', identity: '9f', announceOnMissing: true, quietOnMissing: true }) as never)
+    expectKept(store)
+    expect(store.getState().chat.activeSlot).toBe('slot-b')
+    read.mockImplementationOnce(async () => { expectKept(store); return page })
+    await store.dispatch(switchSlot({ key: 'slot-a', identity: '9f' }) as never)
+    expectRead(store)
+  })
+
   it('leaves another chat\'s mark alone and files no jump for it', async () => {
     const store = await storeWithOpenChat('slot-c')
     store.dispatch(markSlotUnreadFrom({ slot: 'slot-b', ts: '2026-12-14T09:00:00+00:00' }))
