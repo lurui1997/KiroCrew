@@ -82,6 +82,12 @@ UNATTENDED_ENTITLEMENT: Final = "turns.unattended"
 #: (``fs_read``, one of :data:`UNATTENDED_BUILTINS`) or one MCP tool (``@server/tool``).
 #: A whole server, a wildcard or a spelling the allowlist would rewrite declares nothing.
 UNATTENDED_ENTRY_PREFIX: Final = UNATTENDED_ENTITLEMENT + ":"
+#: The approval of one unattended tool for the turns an App runs on its own Bots
+#: (``ctx.members.run``): this prefix, then the tool. An App never writes it: the host
+#: derives one from each :data:`UNATTENDED_ENTRY_PREFIX` entry of an App that declares
+#: ``permissions.members`` (:func:`own_bot_entries`). An approval stored before it
+#: existed names only the App's own chats, so this entry waits for the owner.
+OWN_BOTS_ENTRY_PREFIX: Final = UNATTENDED_ENTITLEMENT + ".bots:"
 #: The most tools one App may declare for unattended turns: the allowlist's own bound.
 MAX_UNATTENDED_TOOLS: Final = 64
 #: The built-ins an App may list, each one the owner can be told about in plain words
@@ -164,6 +170,63 @@ def unattended_tools(entries: Iterable[Any]) -> tuple[str, ...]:
     return tuple(_unattended_tool(e) for e in unattended_entries(entries))
 
 
+def own_bot_entries(entries: Iterable[Any]) -> list[str]:
+    """The :data:`OWN_BOTS_ENTRY_PREFIX` entry of each unattended tool in *entries*."""
+    return [OWN_BOTS_ENTRY_PREFIX + tool for tool in unattended_tools(entries)]
+
+
+def asked_by_manifest(held: Mapping[str, Iterable[str]]) -> list[str]:
+    """The families of *held* with an entry the manifest itself asks for: not one the host
+    derived (:data:`OWN_BOTS_ENTRY_PREFIX`), which can wait with no new App version."""
+    return [
+        family
+        for family, entries in held.items()
+        if any(not entry.startswith(OWN_BOTS_ENTRY_PREFIX) for entry in entries)
+    ]
+
+
+def names_own_bots(entries: Iterable[str]) -> bool:
+    """Whether *entries* hold one for the turns an App runs on its own Bots."""
+    return any(entry.startswith(OWN_BOTS_ENTRY_PREFIX) for entry in entries)
+
+
+def without_taken_back(entries: list[str], revoked: frozenset[str] | None) -> list[str]:
+    """*entries* less the own Bots' ones the owner took back: an off switch on the App's
+    page, not a new permission. *revoked* is the App's revoked list, which holds each such
+    entry until the owner approves it again. None, a list that cannot be read, drops every
+    own Bots' entry, so nothing offers one as new. Reads nothing."""
+    return [
+        e
+        for e in entries
+        if not e.startswith(OWN_BOTS_ENTRY_PREFIX) or (revoked is not None and e not in revoked)
+    ]
+
+
+def own_bot_tools(approved: Iterable[Any]) -> tuple[str, ...]:
+    """The tools *approved* lets the App's turns on its own Bots run unasked, in order."""
+    approved = set(approved)
+    # Listed for the App's own chats too: the range only ever adds to that approval.
+    return tuple(
+        tool
+        for tool in unattended_tools(sorted(approved))
+        if OWN_BOTS_ENTRY_PREFIX + tool in approved
+    )
+
+
+def own_bot_tools_now(name: str, approved: Iterable[Any]) -> tuple[str, ...]:
+    """:func:`own_bot_tools` of App *name*, less each one its revoked list names: a
+    take-back writes that list first, so the approved set can still hold the entry when
+    the gateway stopped in between. None while the list cannot be read: a tool the owner
+    took back may be in the part that cannot. Blocking."""
+    from kiro_crew.apps import protected_app_state  # noqa: PLC0415
+
+    approved = list(approved)
+    if not own_bot_tools(approved):
+        return ()
+    revoked = protected_app_state.revoked_agent_tools_or_none(name)
+    return own_bot_tools(without_taken_back(approved, revoked))
+
+
 def installed_scopes(declared: Iterable[Any]) -> list[str]:
     """The *declared* scopes an installed App's grant may hold, in :data:`INSTALLED_SCOPES` order."""
     wanted = {s for s in declared if isinstance(s, str)}
@@ -171,9 +234,15 @@ def installed_scopes(declared: Iterable[Any]) -> list[str]:
 
 
 def _declared(permissions: Any) -> list[str]:
+    """What *permissions* asks the owner to approve: the declared entries, then, for an
+    App that may run Bots of its own, the same tools for those Bots' turns."""
     if isinstance(permissions, dict):
-        return declared_scopes(permissions.get(GRANT_FAMILY))
-    return declared_scopes(getattr(permissions, GRANT_FAMILY, None))
+        declared = declared_scopes(permissions.get(GRANT_FAMILY))
+        members = permissions.get("members")
+    else:
+        declared = declared_scopes(getattr(permissions, GRANT_FAMILY, None))
+        members = getattr(permissions, "members", None)
+    return declared + own_bot_entries(declared) if members is True else declared
 
 
 def crew_api_grant_entries(permissions: Any) -> dict[str, list[str]]:
@@ -198,7 +267,13 @@ def _approved(app: str, declared: list[str]) -> list[str] | None:
 
 def crew_api_grant_row(name: str, manifest: Any) -> dict[str, Any]:
     """The ``crewApiGrant`` key of an App row, absent when nothing is declared:
-    ``approved`` the declared scopes the owner approved, ``staged`` the ones waiting."""
+    ``approved`` the declared scopes the owner approved, ``staged`` the ones waiting, and
+    ``revoked`` the own Bots' entries the owner had approved and took back on the App's
+    page. An own Bots' entry adds to its tool's approval for the App's chats, so while that
+    one waits it is neither approved nor offered back alone. ``unknown`` is True while the
+    approval, or what was taken back, cannot be read: nothing is then listed as waiting or
+    as taken back, since either would offer an approval of something unread, and no own
+    Bots' entry as approved, since each of their calls asks meanwhile. Blocking."""
     permissions = (
         manifest.get("permissions")
         if isinstance(manifest, dict)
@@ -207,13 +282,47 @@ def crew_api_grant_row(name: str, manifest: Any) -> dict[str, Any]:
     declared = _declared(permissions)
     if not declared:
         return {}
-    approved = _approved(name, declared) or []
+    known = _approved(name, declared)
+    works = own_bot_entries(known or [])
+    taken_back: frozenset[str] | None = frozenset()
+    if names_own_bots(declared):
+        from kiro_crew.apps import protected_app_state  # noqa: PLC0415
+
+        taken_back = protected_app_state.revoked_agent_tools_or_none(name)
+    # An entry in both records is taken back (``own_bot_tools_now``).
+    approved = [
+        s
+        for s in without_taken_back(known or [], taken_back)
+        if not names_own_bots([s]) or s in works
+    ]
+    if known is None or taken_back is None:
+        return {
+            "crewApiGrant": {"approved": approved, "staged": [], "revoked": [], "unknown": True}
+        }
+    held = [s for s in declared if s not in approved]
     return {
         "crewApiGrant": {
             "approved": approved,
-            "staged": [s for s in declared if s not in approved],
+            "staged": without_taken_back(held, taken_back),
+            "revoked": [s for s in held if s in taken_back and s in works],
         }
     }
+
+
+def holds_own_bots(row: dict[str, Any]) -> bool:
+    """Whether *row*, an App row, holds an entry for the App's own Bots, approved or not."""
+    grant = row.get("crewApiGrant") or {}
+    return names_own_bots(e for k in ("approved", "staged", "revoked") for e in grant.get(k, ()))
+
+
+def with_own_bots_named(name: str, row: dict[str, Any]) -> dict[str, Any]:
+    """*row*, an App row, with ``crewApiGrant.ownBots``: the Bots an approval for the App's
+    own Bots covers now, as the owner knows them, or None when the roster cannot be read.
+    For a row that ``holds_own_bots``, and a request that passes the owner check: the
+    caller has checked both. Blocking."""
+    from kiro_crew.apps.app_members_sdk import own_bot_labels  # noqa: PLC0415
+
+    return {**row, "crewApiGrant": {**row["crewApiGrant"], "ownBots": own_bot_labels(name)}}
 
 
 def _store() -> Any:
@@ -251,6 +360,10 @@ def _approved_now(name: str) -> tuple[list[str], str] | None:
     approved = _approved(name, declared)
     if approved is None or _tree_swap_spanned(swap_before, _tree_swap_state(name)):
         return None
+    if names_own_bots(approved):
+        revoked = protected_app_state.revoked_agent_tools_or_none(name)
+        if revoked is not None:  # unread, it ends no grant: each call asks meanwhile
+            approved = without_taken_back(approved, revoked)
     display = str(getattr(manifest, "displayName", "") or name)
     return approved, display
 
@@ -374,7 +487,7 @@ def after_enable(name: str) -> GrantUnwritten | None:
         if install is None:
             return None
         store = _store()
-        if not installed_scopes(scopes) and installed.grant_id_of(store, name) is None:
+        if not installed.earns_grant(scopes) and installed.grant_id_of(store, name) is None:
             return None  # nothing to give or to end, so nothing to wait for
         installed.turn_on(
             store,
@@ -684,6 +797,7 @@ __all__ = [
     "INSTALLED_ONLY_SCOPES",
     "INSTALLED_SCOPES",
     "MAX_UNATTENDED_TOOLS",
+    "OWN_BOTS_ENTRY_PREFIX",
     "PREVIEW_NAME",
     "UNATTENDED_BUILTINS",
     "UNATTENDED_ENTITLEMENT",
@@ -693,6 +807,7 @@ __all__ = [
     "bots_it_made",
     "after_record_write",
     "after_uninstall",
+    "asked_by_manifest",
     "crew_api_grant_entries",
     "crew_api_grant_row",
     "declared_scopes",
@@ -705,6 +820,13 @@ __all__ = [
     "installed_scopes",
     "reconcile_at_start",
     "note_record_write",
+    "holds_own_bots",
+    "names_own_bots",
+    "own_bot_entries",
+    "own_bot_tools",
+    "own_bot_tools_now",
+    "with_own_bots_named",
+    "without_taken_back",
     "record_writer_active",
     "record_writer_began",
     "record_writer_ended",
