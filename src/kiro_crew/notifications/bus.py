@@ -149,6 +149,11 @@ _MAX_MEMBER_FIELD_LEN = MAX_SHORT_STRING
 # would only protect keys already present, letting meta smuggle unvalidated
 # values into schema fields that were unset (e.g. meta={"url": "https://..."}
 # bypassing the deep-link validation when payload.url is None).
+#: Bounds of ``NotificationPayload.asks_options``, retained on every stored note it
+#: names: a choice list past them is not named at all (``inbox.asks_options_for``).
+ASKS_OPTIONS_MAX = 32
+ASKS_OPTION_CHARS = 500
+
 _RESERVED_NOTE_KEYS = frozenset(
     {
         "kind",
@@ -178,6 +183,9 @@ _RESERVED_NOTE_KEYS = frozenset(
         # Whether Do Not Disturb holds the note; set only by gateway producers,
         # read and dropped by the delivery sink.
         "dnd_exempt",
+        # Whether the note waits on the person (``notifications.inbox``); set only
+        # by gateway producers, read and dropped by the delivery sink.
+        "waits_on_person",
         # The dashboard copy a gateway-written note renders in the reader's
         # language. Only gateway producers set it, so an app or agent cannot
         # make its note read as one of the gateway's own.
@@ -194,6 +202,25 @@ _RESERVED_NOTE_KEYS = frozenset(
         # Set by the delivery sink on a note from or about an Incognito or
         # Temporary chat, so an export can leave it out; meta must not forge it.
         "restricted",
+        # Whether the note waits on the person (``notifications.inbox``), stamped by
+        # the delivery sink; a forged "waiting" would make a note look like one that
+        # needs an answer, and a forged "held" would keep it from a chat app.
+        "inbox",
+        # The priority a held note had (``notifications.inbox``), which decides its
+        # expiry; a forged one could make a note expire or outlive its ttl.
+        "held_priority",
+        # The reply a note mirrors (``NotificationPayload.reply_ts``); a forged one
+        # would fold a note into a live item and read it when that item is answered.
+        "reply_ts",
+        # Whether the reply offered choices (``NotificationPayload.offers_choices``);
+        # a forged one would let a newer reply read a note that waits on its own.
+        "offers_choices",
+        # The choices a ``send_message`` note asks and the KAS ask a workflow note
+        # names (``NotificationPayload.asks_options`` / ``kas_ask``): each folds the
+        # note into a chat's live wait and lets that wait's answer read it, so only
+        # gateway producers set them.
+        "asks_options",
+        "kas_ask",
     }
 )
 
@@ -292,6 +319,26 @@ class NotificationPayload:
     # dropped by the delivery sink; never caller-supplied. A session mute still
     # applies to it.
     dnd_exempt: bool = False
+    # True for a note that waits on the person although nothing else on it says so
+    # (a reminder they asked for, a run held for their sign-in, a refused run that
+    # offers the allow, a skill candidate to review). Read only by the Smart
+    # notification rule (``notifications.inbox``), never by Do Not Disturb or a
+    # mute. Set only by gateway producers; read and dropped by the delivery sink.
+    waits_on_person: bool = False
+    # The stamp (``ts``) of the chat reply this note was cut from, in the chat its
+    # ``slot`` names: the identity of the wait it mirrors, so the Smart notification
+    # inbox lists one wait once (``notifications.inbox.same_wait``). Set only by
+    # gateway producers, while Smart notification is on.
+    reply_ts: str = ""
+    # True when the reply this note was cut from ended in ``[OPTIONS:]``, read from the
+    # whole reply at publish time: the stored body may be cut to its cap or redacted,
+    # so a later decision never re-parses it. Set only by gateway producers.
+    offers_choices: bool = False
+    # The choices a ``send_message`` note asks the person (``inbox.same_wait``) and the
+    # KAS workflow ask a note stands for (``inbox.mirrors_chat_wait``). Set only by
+    # gateway producers.
+    asks_options: tuple[str, ...] = ()
+    kas_ask: str = ""
 
     def validate(self) -> None:
         """Raise :class:`NotificationValidationError` on any schema violation."""
@@ -315,6 +362,25 @@ class NotificationPayload:
             raise NotificationValidationError("no_sound must be a boolean")
         if not isinstance(self.dnd_exempt, bool):
             raise NotificationValidationError("dnd_exempt must be a boolean")
+        if not isinstance(self.waits_on_person, bool):
+            raise NotificationValidationError("waits_on_person must be a boolean")
+        if not isinstance(self.offers_choices, bool):
+            raise NotificationValidationError("offers_choices must be a boolean")
+        if (
+            not isinstance(self.asks_options, tuple)
+            or len(self.asks_options) > ASKS_OPTIONS_MAX
+            or not all(
+                isinstance(o, str) and len(o) <= ASKS_OPTION_CHARS for o in self.asks_options
+            )
+        ):
+            raise NotificationValidationError(
+                f"asks_options must be at most {ASKS_OPTIONS_MAX} strings of at most"
+                f" {ASKS_OPTION_CHARS} chars"
+            )
+        if not isinstance(self.kas_ask, str) or len(self.kas_ask) > 256:
+            raise NotificationValidationError("kas_ask must be a string of at most 256 chars")
+        if not isinstance(self.reply_ts, str) or len(self.reply_ts) > 64:
+            raise NotificationValidationError("reply_ts must be a string of at most 64 chars")
         if self.ttl is not None and (
             not isinstance(self.ttl, int)
             # bool is an int subclass: the sweeper deliberately excludes it,
@@ -444,6 +510,11 @@ def payload_from_legacy(
     publisher_session: str | None = None,
     i18n: dict[str, Any] | None = None,
     dnd_exempt: bool = False,
+    waits_on_person: bool = False,
+    reply_ts: str = "",
+    offers_choices: bool = False,
+    asks_options: tuple[str, ...] = (),
+    kas_ask: str = "",
 ) -> NotificationPayload:
     """Build a v2 payload from the legacy ``notify(kind, ...)`` call shape.
 
@@ -473,7 +544,8 @@ def payload_from_legacy(
     an invalid value raises rather than being repaired. ``i18n`` names the
     dashboard copy for the note (see :attr:`NotificationPayload.i18n`), and
     ``dnd_exempt`` keeps Do Not Disturb from holding it (see
-    :attr:`NotificationPayload.dnd_exempt`).
+    :attr:`NotificationPayload.dnd_exempt`), and ``waits_on_person`` marks it as
+    waiting on the person (see :attr:`NotificationPayload.waits_on_person`).
     """
     if channel is None:
         channel = _channel_for_kind(kind)
@@ -503,6 +575,11 @@ def payload_from_legacy(
         publisher_session=publisher_session,
         i18n=i18n,
         dnd_exempt=dnd_exempt,
+        waits_on_person=waits_on_person,
+        reply_ts=reply_ts,
+        offers_choices=offers_choices,
+        asks_options=tuple(asks_options),
+        kas_ask=kas_ask,
         meta=dict(meta) if meta else {},
     )
 
@@ -613,6 +690,10 @@ class NotificationBus:
     def is_registered(self, channel: str) -> bool:
         return channel in self._channels
 
+    def default_priority(self, channel: Any) -> str | None:
+        """The priority *channel* was registered with, or ``None`` for an unknown one."""
+        return self._channels.get(channel) if isinstance(channel, str) else None
+
     def channels(self) -> dict[str, str]:
         """Snapshot of registered channels: {channel: default_priority}."""
         return dict(self._channels)
@@ -658,6 +739,16 @@ class NotificationBus:
             note["no_sound"] = True
         if payload.dnd_exempt:
             note["dnd_exempt"] = True
+        if payload.waits_on_person:
+            note["waits_on_person"] = True
+        if payload.reply_ts:
+            note["reply_ts"] = payload.reply_ts
+        if payload.offers_choices:
+            note["offers_choices"] = True
+        if payload.asks_options:
+            note["asks_options"] = list(payload.asks_options)
+        if payload.kas_ask:
+            note["kas_ask"] = payload.kas_ask
         if payload.meta:
             # Meta keys merge flat into the note (legacy behavior — the
             # frontend reads note.job_id / note.slot / note.session_key

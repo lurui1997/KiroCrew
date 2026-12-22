@@ -644,6 +644,9 @@ def notify_refused(
                 key=_note_key(job.id, key),
                 actions=actions,
                 meta={"deny_job": job.id},
+                # A refusal the person can allow waits on them; one no allow can
+                # reach only reports.
+                waits_on_person=bool(offer),
                 i18n={
                     "id": "cron_deny_refused_offer" if offer else "cron_deny_refused",
                     "params": {

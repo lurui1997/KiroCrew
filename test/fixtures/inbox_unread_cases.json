@@ -1,0 +1,15 @@
+{
+  "_doc": "One rule for what counts as unread: the gateway's notifications.inbox.counts_unread (every server unread count) and the dashboard's noteCountsUnread (notificationInboxCount.ts, the tab title and badges). on is Smart notification.",
+  "cases": [
+    {"name": "on: an unread waiting note counts", "on": true, "note": {"inbox": "waiting", "priority": "default"}, "unread": true},
+    {"name": "on: a waiting note marked read does not", "on": true, "note": {"inbox": "waiting", "acked": true}, "unread": false},
+    {"name": "on: a held note does not", "on": true, "note": {"inbox": "held", "priority": "passive"}, "unread": false},
+    {"name": "on: a note from before the setting (no inbox field) does not", "on": true, "note": {"priority": "default"}, "unread": false},
+    {"name": "on: a waiting note on a channel the person set passive still counts", "on": true, "note": {"inbox": "waiting", "priority": "passive"}, "unread": true},
+    {"name": "on: a waiting note Do Not Disturb or a mute silenced does not", "on": true, "note": {"inbox": "waiting", "priority": "passive", "silenced": true}, "unread": false},
+    {"name": "off: an unread default note counts", "on": false, "note": {"priority": "default"}, "unread": true},
+    {"name": "off: a read note does not", "on": false, "note": {"priority": "critical", "acked": true}, "unread": false},
+    {"name": "off: a passive note does not", "on": false, "note": {"priority": "passive"}, "unread": false},
+    {"name": "off: a silenced note does not", "on": false, "note": {"priority": "default", "silenced": true}, "unread": false}
+  ]
+}

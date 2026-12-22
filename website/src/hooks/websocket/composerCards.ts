@@ -8,7 +8,8 @@ import { markSlotUnread } from '../../store/dashboardSlice'
 import { setQuestionCard, noteDisplacedQuestion, resolveQuestionCard, setFollowupCard, setFolderSuggestion, isAnsweredQuestionEnding, markQuestionSettled, pendingQuestionFor } from '../../store/chatSlice'
 import { handBackQuestionDraft, questionDraftText } from '../../lib/questionDraftHandBack'
 import type { ChatState } from '../../store/chatSlice'
-import { dispatchMcNotification, APPROVAL_KIND } from '../notificationEvent'
+import { APPROVAL_KIND } from '../notificationEvent'
+import { ring } from '../smartSound'
 import { loadUnreadOnAttention } from '../unreadOnAttention'
 import { api } from '../../api/client'
 import { isSlotOnScreen } from './attention'
@@ -274,6 +275,7 @@ export function useComposerCards(dispatch: AppDispatch): ComposerCards {
             card_id: q.card_id,
             native: q.native,
             questions: q.questions as Parameters<typeof setQuestionCard>[0]['questions'],
+            ...(q.brief ? { brief: q.brief } : {}),
           }))
         }
         readOkRef.current = true
@@ -289,7 +291,7 @@ export function useComposerCards(dispatch: AppDispatch): ComposerCards {
       const id = data.ask_id || data.card_id
       if (current?.slot === data.slot && !reconnecting
           && (!id || identityOf(previous) !== id)) {
-        dispatchMcNotification(APPROVAL_KIND)
+        ring(APPROVAL_KIND, { waits: true, slot: data.slot })
         // A new card means the agent waits on the user. The default mode
         // already badged the session on the rows that led here.
         if (loadUnreadOnAttention() && !isSlotOnScreen(data.slot)) dispatch(markSlotUnread({ slot: data.slot }))

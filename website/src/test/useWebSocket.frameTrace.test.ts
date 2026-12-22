@@ -1117,6 +1117,7 @@ const EXPECTED_FRAMES: Record<string, string[]> = {
   ],
   "session_summary": [
     'query invalidateQueries ["session-summary","slot-a"]',
+    'query invalidateQueries ["notifications","inbox"]',
   ],
   "pins_changed": [
     'query invalidateQueries ["chat-pins","slot-a"]',

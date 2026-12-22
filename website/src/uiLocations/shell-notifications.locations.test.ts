@@ -8,7 +8,7 @@ import { describe, expect, it } from 'vitest'
 import * as fs from 'node:fs'
 import * as path from 'node:path'
 
-interface Req { kind: string; value?: string; location?: string; when?: string; id?: string }
+interface Req { kind: string; value?: string; location?: string; when?: string; id?: string; flag?: string }
 interface Placement { surface_id: string; route: string; parent_ids: string[]; entry_kind: string; requires: Req[] }
 interface Loc { id: string; kind: string; label_key: string; alias_keys?: string[]; terms?: Record<string, string[]>; placements: Placement[] }
 
@@ -23,6 +23,8 @@ const TERMINAL_SRC = src('../components/BottomTerminalPanel.tsx')
 // The shell's rail chrome and notification sheet moved out of App.tsx.
 const RAIL_SRC = src('../shell/nav/railChrome.tsx')
 const SHEET_SRC = src('../shell/notifications/notificationSheet.tsx')
+// The bell's inbox, drawn in the feed's place while Smart notification is on.
+const INBOX_SRC = src('../components/notifications/NotificationInbox.tsx')
 
 const cond = (id: string): Req => ({ kind: 'condition', id })
 const vp = (value: 'desktop' | 'mobile'): Req => ({ kind: 'viewport', value })
@@ -73,11 +75,16 @@ const EXPECTED: Record<string, Expect> = {
   },
   'shell.notifications.open-inbox': {
     kind: 'link', labelKey: 'app.open_inbox', aliasKeys: ['app.open_the_full_inbox'], source: SHEET_SRC, en: 'Open inbox', zh: '打开收件箱',
-    placements: [shell('menu', ['shell.notifications'], [])],
+    placements: [shell('menu', ['shell.notifications'], [cond('smart_notification_off')])],
   },
   'shell.focus-mode': {
     kind: 'toggle', labelKey: 'app.focus_mode', source: APP_SRC, en: 'Focus mode', zh: '专注模式',
     placements: [shell('header', [], [vp('desktop')])],
+  },
+  // The Chinese labels are the approved design's words (the parent's translation pass supplies them).
+  'notifications.inbox.list': {
+    kind: 'list', labelKey: 'components.notifications.notificationInbox.title', source: INBOX_SRC, en: 'Waiting on you', zh: '等你回应',
+    placements: [shell('content', ['shell.notifications'], [cond('smart_notification_on')])],
   },
   'notifications.mark-all-read': {
     kind: 'button', labelKey: 'components.notifications.notificationFeed.mark_all_as_read', source: FEED_SRC, en: 'Mark all as read', zh: '全部标为已读',
@@ -137,7 +144,7 @@ describe('shell and notifications area locations', () => {
       // Exactly one marker, in the render file this batch owns.
       const marker = `uiLocation('${id}'`
       expect(e.source.split(marker).length - 1, id).toBe(1)
-      for (const other of [APP_SRC, FEED_SRC, DETAIL_SRC, TERMINAL_SRC, RAIL_SRC, SHEET_SRC].filter(s => s !== e.source)) {
+      for (const other of [APP_SRC, FEED_SRC, DETAIL_SRC, TERMINAL_SRC, RAIL_SRC, SHEET_SRC, INBOX_SRC].filter(s => s !== e.source)) {
         expect(other.includes(marker), id).toBe(false)
       }
       // Every location carries newcomer terms in English and Chinese.

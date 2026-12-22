@@ -4055,6 +4055,19 @@ export const SETTINGS_REGISTRY: SettingEntry[] =
     "description": "New skill candidates awaiting your approval"
   },
   {
+    "id": "notifications.smart-notification",
+    "label": "Smart notification",
+    "labelKey": "pages.settings.notificationsPanel.smart_notification",
+    "hint": "The bell lists only what waits on you from every chat, such as approvals, questions and choices, and you answer each one there.",
+    "tab": "notifications",
+    "type": "toggle",
+    "occurrence": 1,
+    "params": {
+      "sub": "sources"
+    },
+    "configKey": "dashboard.smart_notification"
+  },
+  {
     "id": "notifications.sources",
     "params": {
       "sub": "sources"

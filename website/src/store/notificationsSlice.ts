@@ -6,6 +6,7 @@ import { coordinatorTarget, approvalTargetKey, sameApprovalTarget } from '../typ
 import { asNamed } from '../components/chat-input/sessionAllow'
 import { jsonEqual } from '../utils/structuralEqual'
 import { registerModuleStateReset } from '../lib/moduleStateReset'
+import { smartNotificationOn as smartSettingOn } from '../utils/smartNotification'
 
 interface NotificationsState {
   items: Notification[]
@@ -133,9 +134,31 @@ const initialState: NotificationsState = {
  *  monotonically for the tab's lifetime (ack only flips a flag) — part of
  *  the long-lived-tab heap retention class. Applied on both the
  *  live SSE path and the fetch path so the page and the bell see one
- *  consistent bounded list; oldest entries drop first. Older history stays
- *  in the backend notification log. */
+ *  consistent bounded list; oldest entries drop first, except that with
+ *  Smart notification on a note the dashboard does not list leaves before one
+ *  it lists (`capRows`), and stored notes and this tab's own approval rows have
+ *  separate bounds (`LOCAL_APPROVAL_ROW_CAP`). Older history stays in
+ *  the backend notification log. */
 export const NOTIFICATIONS_RING_CAP = 200
+
+/** Whether the Smart notification setting is on in this tab. */
+export const smartNotificationOn = (): boolean => smartSettingOn()
+
+/** Whether the dashboard lists note *n*. With Smart notification off, every note.
+ *  With it on, only one that waits on the person: a note the gateway stamped
+ *  `inbox: "waiting"`, or an approval row this tab raised (`_local`), which the
+ *  gateway never stores. A `held` note and one stored with no `inbox` field stay in
+ *  the list, so turning the setting off shows them again, but nothing lists, counts,
+ *  searches, clears or marks them while it is on. The one test every such surface
+ *  reads, through `shownNotes` or `useShownNotes`. */
+export function noteShown(n: Pick<Notification, 'inbox' | 'kind' | '_local'>, smartOn: boolean): boolean {
+  return !smartOn || n.inbox === 'waiting' || isLocalApprovalRow(n)
+}
+
+/** The notes of *items* the dashboard lists: *items* itself with Smart notification off. */
+export function shownNotes<T extends Pick<Notification, 'inbox' | 'kind' | '_local'>>(items: readonly T[], smartOn: boolean): readonly T[] {
+  return smartOn ? items.filter(n => noteShown(n, true)) : items
+}
 
 
 /** True when an attention surface must skip *n*.
@@ -188,21 +211,60 @@ const pruneAckStamps = (state: NotificationsState) => {
   }
 }
 
-/** The one ring cap, used by every path that grows the list. It evicts the
- *  oldest rows, except a row with a decision in flight: that decision's
- *  response must still land on it, the same rule `replaceRows` keeps for a
- *  snapshot. A settled row (retired, or a failed DELETE) is evicted like any
- *  other note. The list can exceed the cap only by rows this tab is deciding,
- *  and an evicted row's marks leave with it. */
-const capRows = (state: NotificationsState, items: Notification[]): Notification[] => {
-  let excess = items.length - NOTIFICATIONS_RING_CAP
-  if (excess <= 0) return items
-  const deciding = state.approvalDecisions ?? {}
-  return items.filter(n => {
-    if (excess > 0 && !Object.hasOwn(deciding, n.ts)) { excess -= 1; return false }
-    return true
-  })
+/** The bound on approval rows this tab raised itself (`isLocalApprovalRow`) while
+ *  Smart notification is on. They have no stored copy, so they get their own seats and never take one of
+ *  the `NOTIFICATIONS_RING_CAP` seats the gateway's stored notes fill. */
+export const LOCAL_APPROVAL_ROW_CAP = 200
+
+/** The one ring cap, used by every path that grows or replaces the list. With
+ *  Smart notification off, one budget for every row, as before. With it on, stored
+ *  notes and this tab's own approval rows are two populations with two budgets: the stored notes get `NOTIFICATIONS_RING_CAP` seats, the seats the
+ *  gateway's own store keeps, and the local approval rows get
+ *  `LOCAL_APPROVAL_ROW_CAP`, so a local row never evicts a note the gateway
+ *  still lists. Within each, the oldest rows go first, except a row with a
+ *  decision in flight: that decision's response must still land on it, the
+ *  same rule `replaceRows` keeps for a snapshot. A settled row (retired, or a
+ *  failed DELETE) is evicted like any other note. With Smart notification on,
+ *  stored notes leave in the gateway store's own order (`ringGone`), so neither a
+ *  burst of notes that need nothing nor notes marked Done can push out one that
+ *  waits. A population can exceed its budget only by rows this tab
+ *  is deciding, and an evicted row's marks leave with it. */
+/** The rows of *pool* (oldest first) a ring of *cap* evicts, the gateway's own
+ *  order (`notifications.inbox.kept_in_ring`; both read
+ *  `test/fixtures/inbox_ring_cases.json`). With Smart notification on, an unread
+ *  listed row leaves last: every other row goes first, oldest first; off, the
+ *  oldest first. A `pinned` row
+ *  never leaves. */
+export function ringGone<T extends Pick<Notification, 'inbox' | 'kind' | '_local' | 'acked'>>(
+  pool: readonly T[], cap: number, smartOn: boolean, pinned: (n: T) => boolean = () => false,
+): Set<T> {
+  const gone = new Set<T>()
+  let excess = pool.length - cap
+  const passes = smartOn ? [(n: T) => !noteShown(n, true) || !!n.acked, () => true] : [() => true]
+  for (const eligible of passes) {
+    for (const n of pool) {
+      if (excess <= 0) return gone
+      if (!gone.has(n) && !pinned(n) && eligible(n)) { gone.add(n); excess -= 1 }
+    }
+  }
+  return gone
 }
+
+const capRows = (state: NotificationsState, items: Notification[]): Notification[] => {
+  if (items.length <= Math.min(NOTIFICATIONS_RING_CAP, LOCAL_APPROVAL_ROW_CAP)) return items
+  const deciding = state.approvalDecisions ?? {}
+  const pinned = (n: Notification) => Object.hasOwn(deciding, n.ts)
+  // With Smart notification off, one budget for every row, oldest first, as before.
+  const gone = !smartNotificationOn() ? ringGone(items, NOTIFICATIONS_RING_CAP, false, pinned) : new Set([
+    ...ringGone(items.filter(n => !isLocalApprovalRow(n)), NOTIFICATIONS_RING_CAP, true, pinned),
+    ...ringGone(items.filter(isLocalApprovalRow), LOCAL_APPROVAL_ROW_CAP, false, pinned),
+  ])
+  return gone.size ? items.filter(n => !gone.has(n)) : items
+}
+
+/** How many of *items* take a stored-note seat of the ring cap. */
+const storedRowCount = (items: readonly Notification[]): number =>
+  items.reduce((count, n) => (isLocalApprovalRow(n) ? count : count + 1), 0)
 
 const removeRow = (state: NotificationsState, ts: string) => {
   // A row already gone keeps the list itself, as `replaceRows` does: a note this
@@ -373,15 +435,35 @@ export const fetchNotifications = createAsyncThunk(
   },
 )
 
+/** What Clear all and Mark all read act on: `null` with Smart notification off (the
+ *  whole list); on, the listed stored notes the request names, and this tab's own rows. */
+function listedAtPress(notif: NotificationsState): { stored: string[]; local: string[] } | null {
+  if (!smartNotificationOn()) return null
+  const shown = shownNotes(notif.items, true)
+  return { stored: shown.filter(n => !isLocalApprovalRow(n)).map(n => n.ts), local: shown.filter(isLocalApprovalRow).map(n => n.ts) }
+}
+
+const namedIn = (body: unknown, key: 'cleared' | 'acked' | 'unread'): string[] => {
+  const named = (body as Record<string, unknown> | undefined)?.[key]
+  return Array.isArray(named) ? named.filter((ts): ts is string => typeof ts === 'string') : []
+}
+
 export const clearNotifications = createAsyncThunk(
   'notifications/clear',
   async (_arg: void, { getState }) => {
     // Captured BEFORE the request: if the generation has moved by the time
     // this resolves, the `notifications_clear` frame for this very clear
     // already emptied the list and the reducer must not empty it again.
-    const seq = (getState() as { notifications: NotificationsState }).notifications.clearSeq
-    await api.clearNotifications()
-    return { seq }
+    const notif = (getState() as { notifications: NotificationsState }).notifications
+    const seq = notif.clearSeq
+    const listed = listedAtPress(notif)
+    if (!listed) {
+      await api.clearNotifications()
+      return { seq }
+    }
+    // What leaves is what the gateway cleared, plus this tab's own listed approval rows.
+    const body = await api.clearNotifications(listed.stored)
+    return { seq, gone: [...namedIn(body, 'cleared'), ...listed.local] }
   },
 )
 
@@ -449,9 +531,9 @@ export const unackNotification = createAsyncThunk<
 )
 
 export const ackAllNotifications = createAsyncThunk<
-  { stamps: Record<string, number | undefined> },
+  { stamps: Record<string, number | undefined>; acked?: string[]; unread?: string[] },
   void,
-  { rejectValue: { stamps: Record<string, number | undefined> } }
+  { rejectValue: { stamps: Record<string, number | undefined> }; pendingMeta: { smart: boolean } }
 >(
   'notifications/ackAll',
   async (_arg: void, { getState, rejectWithValue }) => {
@@ -459,21 +541,36 @@ export const ackAllNotifications = createAsyncThunk<
     // and a notification that ARRIVES during the request is never marked read
     // (it carries no entry here, so the rule refuses it).
     const notif = (getState() as { notifications: NotificationsState }).notifications
+    // Read in the same synchronous turn as the pending flip's `smart`, so both list the same rows.
+    const listed = listedAtPress(notif)
     const stamps: Record<string, number | undefined> = {}
     for (const n of notif.items) stamps[n.ts] = ackStampOf(notif, n.ts)
+    let body: unknown
     try {
-      await api.ackAllNotifications()
+      body = await (listed ? api.ackAllNotifications(listed.stored) : api.ackAllNotifications())
     } catch {
       return rejectWithValue({ stamps })
     }
-    return { stamps }
+    // With Smart notification on, read is what the gateway marked, plus this tab's own
+    // rows; a listed row goes back to unread only when the gateway says it still is.
+    return listed ? { stamps, acked: [...namedIn(body, 'acked'), ...listed.local], unread: namedIn(body, 'unread') } : { stamps }
   },
+  { getPendingMeta: () => ({ smart: smartNotificationOn() }) },
 )
 
 const notificationsSlice = createSlice({
   name: 'notifications',
   initialState,
   reducers: {
+    /** Smart notification is off: each held row takes back the priority it had
+     *  before it was held, as `GET /api/notifications` serves it then, so the
+     *  feed, the badge and the banners read it as they did before the setting. */
+    restoreHeldPriorities(state) {
+      for (const n of state.items) {
+        // A note produced with no priority was delivered as the default one.
+        if (n.inbox === 'held' && 'held_priority' in n) n.priority = n.held_priority || 'default'
+      }
+    },
     addNotification(state, action: PayloadAction<Notification>) {
       const note = action.payload
       // Read the rows as plain objects, not through the draft: touching each
@@ -664,6 +761,17 @@ const notificationsSlice = createSlice({
         // by the backend — emptying again would delete a live notification.
         // This reducer remains the fallback for a view whose socket is down;
         // such a view converges here, and on reconnect via the refetch.
+        if (action.payload.gone) {
+          // Remove by name, as a single delete does: a row this clear never saw
+          // (delivered meanwhile) stays, and a fetch in flight still lands, minus the
+          // rows withdrawn here, since the gateway kept everything else.
+          const gone = new Set(action.payload.gone)
+          const seq = nextMembershipSeq(state)
+          for (const ts of gone) markWithdrawn(state, ts, seq)
+          replaceRows(state, (original(state.items) ?? []).filter(n => !gone.has(n.ts)), { endDeciding: true })
+          pruneKeyedStamps(state)
+          return
+        }
         if (action.payload.seq !== state.clearSeq) return
         state.clearSeq += 1
         replaceRows(state, [], { endDeciding: true })
@@ -743,8 +851,9 @@ const notificationsSlice = createSlice({
         }
       })
       .addCase(ackAllNotifications.pending, (state, action) => {
-        ;(state.ackAllFlipped ??= {})[action.meta.requestId] = state.items.filter(n => !n.acked).map(n => n.ts)
-        for (const n of state.items) {
+        const listed = state.items.filter(n => noteShown(n, action.meta.smart))
+        ;(state.ackAllFlipped ??= {})[action.meta.requestId] = listed.filter(n => !n.acked).map(n => n.ts)
+        for (const n of listed) {
           n.acked = true
           markAck(state, n.ts)
         }
@@ -766,18 +875,25 @@ const notificationsSlice = createSlice({
         }
       })
       .addCase(ackAllNotifications.fulfilled, (state, action) => {
+        const flipped = new Set(state.ackAllFlipped?.[action.meta.requestId] ?? [])
         delete state.ackAllFlipped?.[action.meta.requestId]
         const stamps = action.payload?.stamps ?? {}
+        const acked = new Set(action.payload?.acked ?? [])
+        const unread = action.payload?.unread && new Set(action.payload.unread)
         for (const n of state.items) {
           if (!stampUnchangedSince(state, n.ts, stamps[n.ts])) continue
-          n.acked = true
+          if (unread) {
+            // The listed rows only; one the gateway says is still unread goes back.
+            if (!flipped.has(n.ts) && !acked.has(n.ts)) continue
+            n.acked = !unread.has(n.ts)
+          } else n.acked = true
           markAck(state, n.ts)
         }
       })
   },
 })
 
-export const { addNotification, ackNotificationByTs, unackNotificationByTs, removeNotificationByTs, dismissNotificationByTs, endApprovalRow, dismissApprovalRow, clearAllNotifications, approvalDecisionBegan, approvalDecisionSettled } = notificationsSlice.actions
+export const { restoreHeldPriorities, addNotification, ackNotificationByTs, unackNotificationByTs, removeNotificationByTs, dismissNotificationByTs, endApprovalRow, dismissApprovalRow, clearAllNotifications, approvalDecisionBegan, approvalDecisionSettled } = notificationsSlice.actions
 export default notificationsSlice.reducer
 
 /** True for an approval row this tab raised itself, from an `approval` frame
@@ -817,7 +933,7 @@ export const applyNotificationDismiss = createAsyncThunk(
   'notifications/applyDismiss',
   (ts: string, { dispatch, getState }) => {
     const { items } = (getState() as { notifications: NotificationsState }).notifications
-    const atCap = items.length >= NOTIFICATIONS_RING_CAP
+    const atCap = (smartNotificationOn() ? storedRowCount(items) : items.length) >= NOTIFICATIONS_RING_CAP
     dispatch(dismissNotificationByTs(ts))
     if (atCap) void dispatch(fetchNotifications({ keepHeld: true }))
   },

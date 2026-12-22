@@ -21,6 +21,7 @@ import {
   MAC_ACTION_BTN_CLASS, decisionFailedCopy, decidedClearFailedCopy, noteActionLabel,
 } from './notifMeta'
 import NotificationPermissionHint from './NotificationPermissionHint'
+import { useShownNotes, useShownUnreadCount } from './useShownNotes'
 import NotificationCard, { CARD_RADIUS, type NotificationCardAction } from './NotificationCard'
 import { CrewmateNoteFace, CrewmateNoteLabel, CrewmateNoteName, CrewmateRosterError, noteMember } from './CrewmateNoteFace'
 import NotificationClearButton, { NOTIF_CONTROL_HEIGHT } from './NotificationClearButton'
@@ -93,7 +94,7 @@ export default function NotificationFeed({ selectedTs, onSelect, variant = 'pane
 }) {
   const dispatch = useAppDispatch()
   const reduceMotion = useReducedMotion()
-  const items = useAppSelector(s => s.notifications.items)
+  const items = useShownNotes()
   const [filter, setFilter] = useState('')
   // Silenced (muted-channel) rows are ghosts behind an explicit disclosure --
   // mute keeps history but should not clutter the default view. This is NOT a
@@ -484,7 +485,7 @@ export default function NotificationFeed({ selectedTs, onSelect, variant = 'pane
     row?.querySelector<HTMLElement>('[data-testid="notif-approval-notice"]')?.scrollIntoView?.({ block: 'nearest' })
   }, [decideFailed])
 
-  const unread = items.filter(n => !n.acked).length
+  const unread = useShownUnreadCount(items)
   const mac = variant === 'mac'
 
   // Extracted so the two variants can order them differently: panel puts the

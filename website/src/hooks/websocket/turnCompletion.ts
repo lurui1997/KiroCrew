@@ -7,7 +7,8 @@ import type { QueryClient } from '@tanstack/react-query'
 import { store, type AppDispatch } from '../../store'
 import { markSlotUnread } from '../../store/dashboardSlice'
 import { setSlotStatusDetail, refreshSlot, warmSlotCache, selectSidebarSubagentCounts, selectSidebarWorkflowActive, selectSidebarAutomationRunningKeys } from '../../store/chatSlice'
-import { dispatchMcNotification, APPROVAL_KIND, TURN_DONE_KIND, shouldChimeOnTurnDone } from '../notificationEvent'
+import { APPROVAL_KIND, TURN_DONE_KIND, shouldChimeOnTurnDone } from '../notificationEvent'
+import { ringTurnDone, smartSoundOn, whenTurnWaits } from '../smartSound'
 import { shouldNotifyOnChatComplete } from '../chatCompleteNotify'
 import { appsMutingSessions, isSlotMuted } from '../sessionMute'
 import { dndActive, NOTIFICATION_DND_KEY, type NotificationDnd } from '../useNotificationDnd'
@@ -133,18 +134,20 @@ export function useTurnCompletion({ dispatch, queryClient, reconnectingRef }: Tu
         // terminal error) plays the approval sound: the user has to act. Only
         // a routine finish plays the turn sound.
         if (completionNeedsAttention && !questionPending) {
-          dispatchMcNotification(completionNeedsInput || turnErrored ? APPROVAL_KIND : TURN_DONE_KIND)
+          // Smart sound: only a turn that ended waiting on the person rings.
+          ringTurnDone(completionNeedsInput || turnErrored ? APPROVAL_KIND : TURN_DONE_KIND, { slot: data.slot, waiting: completionNeedsInput || turnErrored })
         }
       }
       // Native notifications can carry an OS sound too, so they share
       // the attention gate before applying the opt-in and away checks.
       // A turn that stopped on a question or an error is announced whatever
       // its length: the minimum only quiets routine finishes, as the mute does.
-      if (completionNeedsAttention && shouldNotifyOnChatComplete({
+      const mayToast = () => shouldNotifyOnChatComplete({
         slot: data.slot,
         reconnecting: reconnectingRef.current,
         turnSeconds: completionNeedsInput || turnErrored ? null : runSeconds,
-      })) {
+      })
+      if (completionNeedsAttention && mayToast()) {
         const doneSlot = data.slot as string
         // A session missing from the slot list keeps its key: its title is
         // unknown, not absent.
@@ -156,9 +159,9 @@ export function useTurnCompletion({ dispatch, queryClient, reconnectingRef }: Tu
         // failure wins: the worker has stopped whatever the frame hinted.
         // Literal keys keep the reference statically checkable (see
         // check-i18n-keys.mjs).
-        const doneBody = turnErrored
+        const doneBody = (waits: boolean) => turnErrored
           ? i18nT('hooks.useWebSocket.turn_failed')
-          : completionNeedsInput
+          : waits
             ? i18nT('hooks.useWebSocket.waiting_for_input')
             : i18nT('hooks.useWebSocket.response_ready')
         // Best-effort (same as approval): the helper swallows Android
@@ -167,11 +170,18 @@ export function useTurnCompletion({ dispatch, queryClient, reconnectingRef }: Tu
         // the time being outside the sound hours keeps its OS sound off too,
         // and so does the in-app sound this finish just requested: the OS
         // sound plays only when that sound is off, never on top of it.
-        const sound = loadSoundSettings()
+        const post = (waits: boolean, inAppKind: string) => {
+          const sound = loadSoundSettings()
+          const silent = questionPending || isSoundMuted(sound)
+            || (presetForKind(inAppKind, sound) !== 'none' && sound.volume > 0)
+          postNativeNotification(doneTitle, { body: doneBody(waits), tag: `kirocrew-chat-done:${doneSlot}`, silent })
+        }
         const inAppKind = completionNeedsInput || turnErrored ? APPROVAL_KIND : TURN_DONE_KIND
-        const silent = questionPending || isSoundMuted(sound)
-          || (presetForKind(inAppKind, sound) !== 'none' && sound.volume > 0)
-        postNativeNotification(doneTitle, { body: doneBody, tag: `kirocrew-chat-done:${doneSlot}`, silent })
+        // Smart notification: a finish that needs nothing from the person posts no toast at all.
+        // A turn the row found waiting rang the turn sound (`ringTurnDone`), so that is the in-app sound.
+        if (!smartSoundOn()) post(completionNeedsInput, inAppKind)
+        // A toast that waited for the slot row reads the gate again: the person may be back in the chat by then.
+        else whenTurnWaits({ slot: doneSlot, waiting: completionNeedsInput || turnErrored || questionPending }, byRow => { if (!byRow || mayToast()) post(completionNeedsInput || byRow, byRow ? TURN_DONE_KIND : inAppKind) })
       }
       // Off screen: badge the session, and warm its cache so switching to
       // it renders the finished answer instantly (no on-switch fetch). In

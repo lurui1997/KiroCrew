@@ -10,6 +10,7 @@ from collections.abc import Callable, Iterable
 from concurrent.futures import Executor
 from typing import Any
 
+from kiro_crew.notifications import inbox
 from kiro_crew.notifications.bridge import BELL_ONLY_CHANNELS
 from kiro_crew.notifications.bus import PRIORITIES
 from kiro_crew.notifications.dnd import DoNotDisturb
@@ -138,7 +139,7 @@ def dnd_suppresses(state: Any) -> bool:
     return isinstance(dnd, DoNotDisturb) and dnd.suppresses()
 
 
-def unread_count(notes: Iterable[dict[str, Any]]) -> int:
+def unread_count(notes: Iterable[dict[str, Any]], *, on: bool = False) -> int:
     """How many of *notes* still need the user: not read, and not passive.
 
     Counted from the notes themselves on every read, so acknowledging a note,
@@ -146,12 +147,11 @@ def unread_count(notes: Iterable[dict[str, Any]]) -> int:
     rule is the bell badge's (``shell/topbar/shellHeader.tsx``): a passive note
     and a silenced one (a muted channel or session, which delivery also forces
     to passive) are history, not attention.
+
+    With Smart notification *on* (``inbox.counts_unread``), only an unread note that
+    waits counts, the dashboard's own count then.
     """
-    return sum(
-        1
-        for note in notes
-        if not note.get("acked") and note.get("priority") != "passive" and not note.get("silenced")
-    )
+    return sum(1 for note in notes if inbox.counts_unread(note, on=on))
 
 
 def _priority_rank(note: dict[str, Any]) -> int:
@@ -247,6 +247,9 @@ class NotificationCoordinator:
         publisher_session: str | None = None,
         i18n: dict[str, Any] | None = None,
         dnd_exempt: bool = False,
+        waits_on_person: bool = False,
+        asks_options: tuple[str, ...] = (),
+        kas_ask: str = "",
     ) -> None:
         """Validate a legacy notification and deliver it through the bus."""
         try:
@@ -262,6 +265,8 @@ class NotificationCoordinator:
                 publisher_session=publisher_session,
                 i18n=i18n,
                 dnd_exempt=dnd_exempt,
+                waits_on_person=waits_on_person,
+                **inbox.wait_fields(asks_options=asks_options, kas_ask=kas_ask),
             )
             state.notification_bus.push(payload)
         except self._validation_error:
@@ -284,9 +289,11 @@ class NotificationCoordinator:
         # Delivery-only metadata: read here, so it is never redacted, stored or sent.
         publisher = note.pop("publisher_session", None)
         dnd_exempt = note.pop("dnd_exempt", None) is True
+        waits_on_person = note.pop("waits_on_person", None) is True
         # Urgency is what the producer asked for, read before the user's channel
         # settings reshape it: a blanket channel override must not exempt a mute.
-        urgent = note.get("priority") == "critical" or note.get("channel") in PROTECTED_CHANNELS
+        produced_priority = note.get("priority")
+        urgent = produced_priority == "critical" or note.get("channel") in PROTECTED_CHANNELS
         for key, value in note.items():
             if key != "ts":
                 note[key] = self._redact_value(value)
@@ -303,6 +310,29 @@ class NotificationCoordinator:
         ):
             note["silenced"] = True
             note["priority"] = "passive"
+        # After both rules, so a note they silenced keeps their mark alone, and before
+        # anything stores, broadcasts, pushes or bridges the note, so every surface
+        # reads the held priority.
+        if inbox.enabled():
+            channel = note.get("channel")
+            inbox.stamp(
+                note,
+                urgent=urgent,
+                dnd_exempt=dnd_exempt,
+                waits_on_person=waits_on_person,
+                # The person raised the channel to critical: a session or channel mute
+                # silences the note but does not take it off the list.
+                channel_critical=(
+                    state.notification_channel_settings.priority_override(channel) == "critical"
+                ),
+                # Passive only by the channel's own default: the producer's priority
+                # is that default and the person set no priority for the channel.
+                passive_by_default=(
+                    produced_priority == "passive"
+                    and state.notification_bus.default_priority(channel) == "passive"
+                    and state.notification_channel_settings.priority_override(channel) is None
+                ),
+            )
         self._sweep_expired(state._notification_log)
         # A keyed note always takes the locked write-then-commit path below, even
         # when nothing holds its key yet: its publisher may replace or dismiss it
@@ -410,7 +440,15 @@ class NotificationCoordinator:
         if not replaced:
             return
         note["replaced"] = True
-        if _priority_rank(note) >= min(_priority_rank(old) for old in replaced):
+        # With Smart notification off a held note is served with the priority it had
+        # before it was held (``inbox.as_served``), so a replacement is compared with
+        # that one: a same-priority update stays quiet after the setting is turned off.
+        on = inbox.enabled()
+        ranks = [
+            _priority_rank(old if on else {"priority": inbox.expiry_priority(old)})
+            for old in replaced
+        ]
+        if _priority_rank(note) >= min(ranks):
             note["quiet"] = True
 
     def _replacement_rows(
@@ -428,7 +466,8 @@ class NotificationCoordinator:
         rows = [dict(held) for held in held_snapshot]
         rows.append(dict(note))
         if len(rows) > self._max_persisted:
-            del rows[: len(rows) - self._max_persisted]
+            kept = inbox.kept_in_ring(rows, self._max_persisted, on=inbox.enabled())
+            rows = [rows[index] for index in kept]
         return rows, held_snapshot
 
     def _commit_replacement(
@@ -447,15 +486,18 @@ class NotificationCoordinator:
         self._trim_held_notes(state)
 
     def _trim_held_notes(self, state: Any) -> None:
-        overflow = len(state._notification_log) - self._max_persisted
-        if overflow <= 0:
+        log = state._notification_log
+        if len(log) <= self._max_persisted:
             return
-        del state._notification_log[:overflow]
+        # The store's one ring rule (``inbox.kept_in_ring``), so memory evicts what
+        # the file trim, the rewrite and the load evict.
+        kept = inbox.kept_in_ring(log, self._max_persisted, on=inbox.enabled())
+        log[:] = [log[index] for index in kept]
 
     def _hold(self, state: Any, note: dict[str, Any]) -> None:
         state._notification_log.append(note)
-        if not self._keyed_write_in_flight and len(state._notification_log) > self._max_persisted:
-            del state._notification_log[: len(state._notification_log) - self._max_persisted]
+        if not self._keyed_write_in_flight:
+            self._trim_held_notes(state)
 
     @staticmethod
     def register_sse(state: Any) -> asyncio.Queue[dict[str, Any]]:

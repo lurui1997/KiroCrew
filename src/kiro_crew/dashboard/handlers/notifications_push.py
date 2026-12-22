@@ -302,8 +302,12 @@ async def api_own_notifications(request: web.Request) -> web.Response:
     app_name = await _own_app(request, request.query.get("app"))
     if isinstance(app_name, web.Response):
         return app_name
+    from kiro_crew.notifications import inbox
+
     notes = [n for n in request.app["state"]._notification_log if _is_own(n, app_name)]
-    return web.json_response({"notifications": notes, "unread": unread_count(notes)})
+    on = inbox.enabled()
+    notes = inbox.as_served(notes, on=on)
+    return web.json_response({"notifications": notes, "unread": unread_count(notes, on=on)})
 
 
 async def api_own_notification_ack(request: web.Request) -> web.Response:

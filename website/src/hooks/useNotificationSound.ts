@@ -624,6 +624,27 @@ export function themeTriggerForNotification(
   return available.has('notification') ? 'notification' : null
 }
 
+/** What a notification of `kind` plays right now: the active theme's trigger
+ *  (played by the theme layer), a built-in tone, or nothing. Nothing plays
+ *  while sound is off, the volume is 0, a timed mute runs or the time is
+ *  outside the sound hours, nor when the resolved sound is `none`. The one
+ *  rule both notification listeners follow and the smart-sound coalescer
+ *  (`smartSound.ringOnce`) charges its window by, so a silenced kind never
+ *  holds back one that plays. */
+export type NotificationSound = { theme: string } | { preset: Exclude<SoundChoice, 'none'> }
+export function notificationSoundFor(
+  kind: string | undefined,
+  settings: SoundSettings,
+  available: ReadonlySet<string> = activeThemeSoundTriggers(),
+  now = Date.now(),
+): NotificationSound | null {
+  if (!settings.enabled || settings.volume <= 0 || isSoundMuted(settings, now)) return null
+  const theme = themeTriggerForNotification(kind, settings, available)
+  if (theme !== null) return { theme }
+  const preset = presetForKind(kind, settings)
+  return preset === 'none' ? null : { preset }
+}
+
 /** Installs a window listener that plays sounds on notification SSE events. */
 export function useNotificationSound(): void {
   useEffect(() => {
@@ -647,20 +668,15 @@ export function useNotificationSound(): void {
       current = loadSoundSettings()
     }
     const onNotification = (e: Event) => {
-      if (isSoundMuted(current)) return
       const now = performance.now()
       if (now - lastPlayedAt < 300) return
       const kind = (e as CustomEvent<McNotificationDetail>).detail?.kind
+      const sound = notificationSoundFor(kind, current)
       // The active theme plays its own sound for this event: playing the
       // built-in tone too would stack two sounds on one notification.
-      if (themeTriggerForNotification(kind, current, activeThemeSoundTriggers()) !== null) return
-      // Primary switch: enabled=false yields 'none' from presetForKind, so
-      // WebAudio never plays. Kept as the single gate rather than a second
-      // check here.
-      const preset = presetForKind(kind, current)
-      if (preset === 'none' || current.volume <= 0) return
+      if (sound === null || 'theme' in sound) return
       lastPlayedAt = now
-      playPreset(preset, current.volume, current.customTones ?? {}, missingFileFallback(kind, current))
+      playPreset(sound.preset, current.volume, current.customTones ?? {}, missingFileFallback(kind, current))
     }
     window.addEventListener(MC_SOUND_SETTINGS_CHANGED_EVENT, onSettingsChanged)
     window.addEventListener('storage', onStorage)

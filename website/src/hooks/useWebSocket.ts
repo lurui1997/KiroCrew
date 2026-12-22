@@ -7,7 +7,8 @@ import { applyBackgroundTaskMessage, clearWakeTurn, refetchAllBackgroundTasks } 
 import { useAppDispatch } from '../store'
 import { sseTodoUpdate, sseMcpReportUpdate, sseSlotTitle, triggerRefresh, triggerRefreshExceptCatalog, triggerLiveRefresh, triggerCronRefresh, fetchSlots, remoteSlotRead } from '../store/dashboardSlice'
 import { addNotification, ackNotificationByTs, unackNotificationByTs, applyNotificationDismiss, clearAllNotifications } from '../store/notificationsSlice'
-import { dispatchMcNotification, dispatchLiveNotification } from './notificationEvent'
+import { dispatchLiveNotification } from './notificationEvent'
+import { noteSubject, ring } from './smartSound'
 import { NOTIFICATION_DND_KEY, notificationDndQueryOptions, parseNotificationDnd } from './useNotificationDnd'
 import { quietsWorkerNote } from './quietWorkerChats'
 import {
@@ -115,6 +116,7 @@ export { identityOf, askIdsOf, reconcileQuestions, staleAskIds, useComposerCards
 export { resolvedSince } from './websocket/retiredIds'
 export { UPDATE_RESTART_LATCH_KEY, UPDATE_RESTART_LATCH_TTL_MS, consumeUpdateRestartLatch, handleUpdateProgress } from './websocket/bundleReload'
 export { emitSlotFocused, endSplitPaneFocus } from './websocket/attention'
+export { markGatewayConnected } from './websocket/gatewayConnectivity'
 // The revision ledger is module state, so it has one home and is reached through
 // this facade like every other owner binding.
 // The crew-log panel's cache key and frame applier, reached through this facade
@@ -434,6 +436,8 @@ export function useWebSocket() {
             const key = (data as { key?: string }).key
             if (key) {
               queryClient.invalidateQueries({ queryKey: ['session-summary', key] })
+              // The bell's inbox briefs carry the summary's intent.
+              queryClient.invalidateQueries({ queryKey: ['notifications', 'inbox'] })
             }
             break
           }
@@ -483,7 +487,7 @@ export function useWebSocket() {
             // on, a note a worker chat published plays none either.
             if (!n.silenced && n.priority !== 'passive' && !n.quiet && !n.no_sound
               && !quietsWorkerNote(store.getState().dashboard.slots, n)) {
-              dispatchMcNotification(n.kind)
+              ring(n.kind, noteSubject(n))
             }
             // The in-app banner hears LIVE arrivals only. A reconnect catch-up
             // replays every frame missed while the socket was down, and those

@@ -7,6 +7,7 @@ import { ackNotification } from '../store/notificationsSlice'
 import { PageHeader, StatCard, Card, CardTitle, EmptyState } from '../components/ui'
 import InfoTip from '../components/InfoTip'
 import NotificationFeed from '../components/notifications/NotificationFeed'
+import { useShownNotes, useShownUnreadCount } from '../components/notifications/useShownNotes'
 import NotificationDetailPanel from '../components/notifications/NotificationDetailPanel'
 import { useFeedFocusOnDetailClose } from '../components/notifications/feedFocus'
 import type { Notification } from '../types'
@@ -35,7 +36,7 @@ export const NOTE_KEY_DEEP_LINK_PARAM = 'note_key'
  */
 export default function NotificationsPage() {
   const dispatch = useAppDispatch()
-  const items = useAppSelector(s => s.notifications.items)
+  const items = useShownNotes()
   const feedLoaded = useAppSelector(s => s.notifications.loaded === true)
   const [selectedTs, setSelectedTs] = useState<string | null>(null)
   const [searchParams, setSearchParams] = useSearchParams()
@@ -72,7 +73,7 @@ export default function NotificationsPage() {
     }
   }, [isMobile, selectedTs])
 
-  const unread = items.filter(n => !n.acked).length
+  const unread = useShownUnreadCount(items)
   const byCat = useCallback((k: string) => items.filter(n => n.kind === k).length, [items])
   // Derived from items so deleting/clearing the selected notification clears the
   // detail automatically (no separate selection bookkeeping needed).

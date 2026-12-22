@@ -2755,6 +2755,15 @@
       "guidable": true
     },
     {
+      "id": "notifications.smart-notification",
+      "label": "Smart notification",
+      "tab": "notifications",
+      "route": "/settings/notifications/sources?highlight=key%3Adashboard.smart_notification",
+      "hint": "The bell lists only what waits on you from every chat, such as approvals, questions and choices, and you answer each one there.",
+      "configKey": "dashboard.smart_notification",
+      "guidable": true
+    },
+    {
       "id": "notifications.sources",
       "label": "Sources",
       "tab": "notifications",

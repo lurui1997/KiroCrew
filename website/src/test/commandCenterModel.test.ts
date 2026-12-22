@@ -1,5 +1,6 @@
 import { describe, expect, it } from 'vitest'
-import { FAILED_WORKFLOW_BLOCKED_MS, buildCommandCenter, questionText, runTitle, scopedSlots, slotKey, type CommandCenterSources } from '../pages/chat/command-center/model'
+import answerableCases from '../../../test/fixtures/inbox_answerable_cases.json'
+import { FAILED_WORKFLOW_BLOCKED_MS, buildCommandCenter, decidedInItsChat, questionText, runTitle, scopedSlots, slotKey, type CommandCenterSources } from '../pages/chat/command-center/model'
 import { slotNeedsMe } from '../pages/chat-sidebar/needsMeCard'
 import type { ChatSlot, SubagentActivity } from '../types'
 
@@ -374,5 +375,22 @@ describe('effectiveApprovalMode', () => {
     expect(effectiveApprovalMode('normal', slot)).toBe('trust')
     expect(effectiveApprovalMode('normal', slot)).toBe(slotApprovalMode('normal', slot))
     expect(effectiveApprovalMode('normal', { ...slot, trust_scope: '' })).toBe('normal')
+  })
+})
+
+describe('an approval only its chat decides', () => {
+  it('gives every case of the table the gateway reads', () => {
+    for (const c of answerableCases.cases) expect(decidedInItsChat(c.approval), c.name).toBe(c.in_its_chat)
+  })
+
+  it.each([{ soft_confirm: 's3.rb' }, { aws_first_use: '1' }, { deny_override: '1' }])('a native one is listed with Open chat and no approval to decide (%o)', mark => {
+    const native = { origin: 'native' as const, request_mid: 'm1', request_id: 'r1', tool: 'shell', tool_input: 'aws s3 rb', tool_kind: 'execute', ...mark }
+    const model = buildCommandCenter(sources({ slots: [slot('root', { pending_approval: true, pending_approval_info: native })] }))
+    expect(model.attention.map(a => [a.id, !!a.approval])).toEqual([['session-approval:root', false]])
+  })
+
+  it.each([{ soft_confirm: 's3.rb' }, { aws_first_use: '1' }])('a coordinator one is listed with Open chat and no approval to decide (%o)', mark => {
+    const model = buildCommandCenter(sources({ slots: [slot('root')], approvals: [{ id: 'req', instance: 'inst', slot: 'dashboard:root', tool: 'shell', ...mark }] }))
+    expect(model.attention.map(a => [a.id, !!a.approval])).toEqual([['session-approval:root', false]])
   })
 })

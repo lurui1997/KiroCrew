@@ -196,7 +196,8 @@ def test_open_inbox_hangs_under_the_bell() -> None:
     (p,) = loc["placements"]
     assert loc["kind"] == "link" and loc["label"] == "Open inbox"
     assert _ids(p) == ["shell.notifications", "shell.notifications.open-inbox"]
-    assert p["entry"] == "menu" and p["requires"] == []
+    # With Smart notification on, the bell draws the inbox in place of this link.
+    assert p["entry"] == "menu" and _req(p) == ["smart_notification_off"]
 
 
 def test_focus_mode_is_a_desktop_header_toggle() -> None:

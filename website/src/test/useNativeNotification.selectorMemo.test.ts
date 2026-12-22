@@ -7,6 +7,7 @@ import { describe, it, expect } from 'vitest'
 import { selectAnnouncingNotes } from '../hooks/useNativeNotification'
 import type { Notification } from '../types'
 import type { RootState } from '../store'
+import { SMART_NOTIFICATION_CACHE_KEY } from '../utils/smartNotification'
 
 const note = (ts: string, fields: Partial<Notification> = {}) =>
   ({ ts, title: ts, body: '', acked: false, ...fields } as Notification)
@@ -25,6 +26,19 @@ describe('selectAnnouncingNotes', () => {
       note('5', { silenced: true, priority: 'passive' }),
     ]
     expect(selectAnnouncingNotes(stateOf(items))).toEqual([keep1, keep2])
+  })
+
+  it('with Smart notification on, keeps only a note that waits; off, every note', () => {
+    const held = note('1', { inbox: 'held' })
+    const unstamped = note('2')
+    const waiting = note('3', { inbox: 'waiting' })
+    expect(selectAnnouncingNotes(stateOf([held, unstamped, waiting]))).toEqual([held, unstamped, waiting])
+    localStorage.setItem(SMART_NOTIFICATION_CACHE_KEY, '1')
+    try {
+      expect(selectAnnouncingNotes(stateOf([held, unstamped, waiting]))).toEqual([waiting])
+    } finally {
+      localStorage.removeItem(SMART_NOTIFICATION_CACHE_KEY)
+    }
   })
 
   it('does not re-run the filter while the notes slice is unchanged', () => {

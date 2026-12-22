@@ -462,6 +462,8 @@ async def _alert_cron_failure(
                     f"Cron: {label}{_threshold_reached_note(job, streak)}",
                     f"{headline}:\n{text}",
                     meta={"job_id": job.id, "failure_hash": fh},
+                    # Nothing of a held run runs until the person signs in again.
+                    waits_on_person=awaiting_sign_in,
                 )
         except Exception:
             logger.debug("Dashboard notify failed in cron run-failure alert path", exc_info=True)

@@ -535,7 +535,8 @@ async def _deliver_cron_reminder(self: GatewayOrchestrator, job: CronJob) -> str
         meta: dict[str, str | bool] = {"job_id": job.id}
         if job.delete_after_run:
             meta["one_shot"] = True
-        self.dashboard_state.notify("cron", title, text, meta=meta)
+        # A reminder is what the person asked to be told, one-time or recurring.
+        self.dashboard_state.notify("cron", title, text, meta=meta, waits_on_person=True)
         bell = True
     delivered = False
     if not job.channel:

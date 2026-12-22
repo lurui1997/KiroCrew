@@ -450,6 +450,26 @@ class TestSendMessageBellFallback:
         assert unread_count(state._notification_log) == 1
 
     @pytest.mark.asyncio
+    @pytest.mark.parametrize("smart", [True, False], ids=["smart-on", "smart-off"])
+    async def test_a_question_with_choices_names_them_only_with_smart_notification_on(
+        self, monkeypatch, tmp_path, smart
+    ):
+        from kiro_crew.config.loader import KiroCrewConfig
+
+        state = _make_state(monkeypatch, tmp_path)
+        cfg = KiroCrewConfig()
+        cfg.dashboard.smart_notification = smart
+        monkeypatch.setattr("kiro_crew.config.live.snapshot", lambda: cfg)
+        worker = _open(state, "chat-2-200")
+        await _send_message_fallback(state, worker, options=["Ship it", "Hold"])
+        note = state._notification_log[-1]
+        assert note["asks_user"] is True
+        if smart:
+            assert note["asks_options"] == ["Ship it", "Hold"]
+        else:
+            assert "asks_options" not in note
+
+    @pytest.mark.asyncio
     async def test_an_unmuted_workers_fallback_note_rings_as_before(self, monkeypatch, tmp_path):
         state = _make_state(monkeypatch, tmp_path)
         worker = _open(state, "chat-2-200")

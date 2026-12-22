@@ -11,10 +11,11 @@ import { deriveToolCallTitle, parseToolArgs } from '../../../utils/toolCallTitle
 import { spawnPromptLabel } from '../../../utils/spawnApprovalText'
 import { showInvisible } from '../../../utils/invisibleText'
 import { isPrivateMemoryMode } from '../../../utils/sessionRefs'
-import { crewApprovalDecidableHere, crewRootOf, liveMateThreads, mateRootOf } from '../../../lib/crewMode'
+import { crewApprovalDecidableHere, crewModeView, crewRootOf, liveMateThreads, mateRootOf } from '../../../lib/crewMode'
 import { readyQueueDepth, turnRunning } from '../sessionLane'
 import { isUntitledSession } from '../../../utils/sessionDisplayTitle'
 import { creatorParent } from '../../../lib/creatorParent'
+import type { QuestionCardBrief, QuestionOptionBrief, QuestionRecommendation } from '../../../types/questionBrief'
 
 export type RunState = 'running' | 'idle' | 'done' | 'blocked' | 'waiting' | 'needs_input' | 'stopped'
 export const APPROVAL_MODE_KEYS: Record<ApprovalModeKey, string> = {
@@ -53,7 +54,12 @@ export interface PendingQuestion {
    * exactly like the composer's follow-up chips; there is no card to dismiss.
    * Its question text is empty here and translated at render (`questionText`). */
   followUp?: boolean
-  questions: { question: string; header?: string; options: { label: string; description?: string }[]; multiSelect?: boolean; choicesOnly?: boolean }[]
+  /** A follow-up's reply: the stamp of the `[OPTIONS:]` reply it offers
+   *  (`options_ts`), so a later choice in the same chat is another question. */
+  reply_ts?: string
+  questions: ({ question: string; header?: string; options: ({ label: string; description?: string } & QuestionOptionBrief)[]; multiSelect?: boolean; choicesOnly?: boolean } & QuestionRecommendation)[]
+  /** The asker's decision brief (`ask_question`'s `background` / `why_you`). */
+  brief?: QuestionCardBrief
 }
 /** A follow-up ask carries no agent wording; its heading is ours, translated at
  * render so a language switch reaches it without a data refresh. */
@@ -75,6 +81,20 @@ export interface PendingApproval {
   deny_override_rule?: string
   /** What a yes covers for the rest of the session (`sessionAllowLabel`). */
   session_allow?: string
+  /** A first-use AWS card's mark and a soft-confirm (irreversible cloud) command's
+   *  catalog row: each card's warning lives on the chat's own card. */
+  aws_first_use?: string
+  soft_confirm?: string
+}
+
+/** Whether an approval is decided only on its chat's own card: a deny-rule override
+ *  (its override choices), a soft-confirm command or a first-use AWS card (their
+ *  warning and account text). Listed with Open chat and no buttons elsewhere. The
+ *  gateway's inbox route withholds an answer by the same rule
+ *  (`notification_inbox._decided_in_its_chat`); both read
+ *  `test/fixtures/inbox_answerable_cases.json`. */
+export function decidedInItsChat(a: { deny_override?: unknown; deny_override_rule?: unknown; soft_confirm?: unknown; aws_first_use?: unknown }): boolean {
+  return !!(a.deny_override || a.deny_override_rule || a.soft_confirm || a.aws_first_use)
 }
 export interface AttentionItem {
   id: string
@@ -172,6 +192,22 @@ export function mateWaitingThreads(slots: readonly ChatSlot[]): Readonly<Record<
     if (live.has(mate) && (s.pending_approval || s.needs_input)) out[mate] = true
   }
   return out
+}
+
+const NO_MATE_THREADS: ReadonlySet<string> = new Set()
+
+/** What the fleet scope reads from the FULL slot set: the person's sessions
+ *  (`crewModeView`), the conductors whose workers wait, and the Bot threads whose
+ *  sessions wait. With `botSessions` a Bot's sessions stay in the list as
+ *  sessions of their own, each with its own approval or question, so there is no
+ *  Bot-thread roll-up to add: the bell's inbox answers each one where it is
+ *  listed. Crew Mode workers are left to their conductor either way. */
+export function fleetSources(slots: ChatSlot[], botSessions = false): Pick<CommandCenterSources, 'slots' | 'crewWaiting' | 'mateWaiting'> {
+  return {
+    slots: crewModeView(slots, false, botSessions ? NO_MATE_THREADS : undefined),
+    crewWaiting: crewWaitingApprovals(slots),
+    mateWaiting: botSessions ? undefined : mateWaitingThreads(slots),
+  }
 }
 
 /** Session keys from the workflow/ledger APIs are scope-qualified; slot keys aren't. */
@@ -309,14 +345,15 @@ export function buildCommandCenter(source: CommandCenterSources, now = Date.now(
     if (!offered.length || attention.some(a => a.slot === s.key && a.kind === 'question')) continue
     addAttention({ id: `options:${s.key}:${s.options_ts || ''}:${offered.join('\u0000')}`, slot: s.key, kind: 'question',
       sessionOnlyOptions: offered.length - labels.length,
-      question: { slot: s.key, followUp: true, questions: [{ question: '', options: labels.map(label => ({ label })) }] } })
+      question: { slot: s.key, followUp: true, reply_ts: s.options_ts || '', questions: [{ question: '', options: labels.map(label => ({ label })) }] } })
   }
   for (const s of slots) {
     const approval = s.pending_approval_info
     if (s.pending_approval && approval?.request_id) {
-      // An override card is answered only in its session, so it is listed as one with
-      // no buttons, as the coordinator's is below.
-      if (approval.origin === 'native' && approval.request_mid && approval.deny_override !== '1') {
+      // An override card is answered only in its session, and a soft-confirm or
+      // first-use AWS card shows its warning only there (`decidedInItsChat`), so each
+      // is listed as one with no buttons, as the coordinator's is below.
+      if (approval.origin === 'native' && approval.request_mid && approval.deny_override !== '1' && !decidedInItsChat(approval)) {
         // Registry IDs can collide. Native provenance never comes from the
         // absence of a coordinator record, and each origin keeps its own card.
         addAttention({ id: `native-approval:${s.key}:${approval.request_id}:${approval.request_mid}`, slot: s.key, kind: 'approval', native: true,
@@ -337,8 +374,9 @@ export function buildCommandCenter(source: CommandCenterSources, now = Date.now(
     // recur. Both render sites key the card by this id, so a replacement
     // request must not reconcile onto a card whose decision already landed.
     // An override card is answered only in its session (Allow once / for this
-    // session / Reject), so it is listed as one with no buttons here.
-    if (keys.has(slot) && approval.deny_override_rule) addAttention({ id: `session-approval:${slot}`, slot, kind: 'approval',
+    // session / Reject), and a soft-confirm or first-use AWS card shows its warning
+    // only there (`decidedInItsChat`), so each is listed as one with no buttons here.
+    if (keys.has(slot) && decidedInItsChat(approval)) addAttention({ id: `session-approval:${slot}`, slot, kind: 'approval',
       approvalMode: effectiveApprovalMode(source.approvalMode || 'normal', slots.find(s => s.key === slot)) })
     else if (keys.has(slot)) addAttention({ id: `approval:${slot}:${approval.id}:${approval.instance || ''}`, slot, kind: 'approval', native: false, approval,
       approvalMode: effectiveApprovalMode(source.approvalMode || 'normal', slots.find(s => s.key === slot)) })

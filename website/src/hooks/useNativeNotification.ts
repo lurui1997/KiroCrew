@@ -38,7 +38,7 @@ import { useAppSelector, useAppStore, type RootState } from '../store'
 // Shared with the tab-title attention count rather than kept file-local: two
 // attention surfaces that spell this rule separately can drift apart, and the
 // backend states it once for all of them.
-import { isSilencedNote } from '../store/notificationsSlice'
+import { isSilencedNote, noteShown, smartNotificationOn } from '../store/notificationsSlice'
 import type { Notification } from '../types'
 // A note's `body` is MARKDOWN by contract -- the detail panel renders it as
 // markdown and producers write `**name** -- description`, `_italics_`,
@@ -58,8 +58,9 @@ import { quietsWorkerNote } from './quietWorkerChats'
 import { crewApiAppOf } from '../components/notifications/crewApiNote'
 
 /** An unread note this hook may toast. A quiet replacement is left out: it is
- *  a keyed note moving along its lifecycle, which lands in the bell unannounced. */
-const announcesToOs = (n: Notification): boolean => !n.acked && !isSilencedNote(n) && !n.quiet
+ *  a keyed note moving along its lifecycle, which lands in the bell unannounced.
+ *  So is a note the dashboard does not list while Smart notification is on. */
+const announcesToOs = (n: Notification, smart: boolean): boolean => !n.acked && !isSilencedNote(n) && !n.quiet && noteShown(n, smart)
 
 // Memoized on the items array rather than filtered in the selector body: the
 // root calls this hook, so the selector runs on every store notification and
@@ -67,7 +68,8 @@ const announcesToOs = (n: Notification): boolean => !n.acked && !isSilencedNote(
 // filter now re-runs only when the slice itself changes reference.
 export const selectAnnouncingNotes = createSelector(
   (s: RootState) => s.notifications.items,
-  items => items.filter(announcesToOs),
+  () => smartNotificationOn(),
+  (items, smart) => items.filter(n => announcesToOs(n, smart)),
 )
 
 export function useNativeNotification(botName: string, avatar: string) {

@@ -4,17 +4,21 @@ import { useImeGuard } from '../hooks/useImeGuard'
 import { AnimatePresence, motion, useReducedMotion } from 'framer-motion'
 import { Check, ChevronLeft, ChevronRight, MessageSquare } from 'lucide-react'
 import { Glass } from './Glass'
+import { Badge } from './ui'
 
 import { i18nT } from '../i18n/t'
 import { ASK_MAX_ANSWER_LEN, NATIVE_MAX_ANSWER_LEN } from '../utils/askQuestionTool'
 import { reportUiControlClick } from '../lib/uiControlTelemetry'
 import { useLanguageGeneration } from '../i18n/useLanguageGeneration'
+import type { QuestionRecommendation } from '../types/questionBrief'
 interface QuestionOption {
   label: string
   description?: string
+  /** What choosing it leads to later, drawn under its label. */
+  consequence?: string
 }
 
-interface Question {
+interface Question extends QuestionRecommendation {
   question: string
   header?: string
   options: QuestionOption[]
@@ -436,11 +440,19 @@ function QuestionCard({ questions, askId, onSubmit, draftAnswers, onDismiss, bus
                     ? i18nT('components.questionCard.select_many_rule')
                     : i18nT('components.questionCard.select_one_rule')}
                 </span>
-                {q.options.map(opt => {
+                {q.options.map((opt, optIndex) => {
                   const isSelected = !!selections[page]?.has(opt.label)
+                  // The asker's recommendation, only when it names this option, and
+                  // what the option leads to later: read out with the option, and
+                  // the badge is a word, so neither rests on colour.
+                  const recommended = !!q.recommended && q.recommended === opt.label
+                  const reason = recommended ? q.recommended_reason?.trim() : ''
+                  const consequence = opt.consequence?.trim()
+                  const detailId = reason || consequence ? `${groupIdBase}-q${page}-o${optIndex}-detail` : undefined
                   return (
                     <button
                       key={opt.label}
+                      aria-describedby={detailId}
                       onClick={() => toggleOption(page, opt.label, q.multiSelect ?? false)}
                       /* WCAG 4.1.2: the selected state must be programmatic, not
                          CSS-only. aria-pressed (toggle button) in BOTH modes: it
@@ -479,8 +491,16 @@ function QuestionCard({ questions, askId, onSubmit, draftAnswers, onDismiss, bus
                       )}
                       <span className="min-w-0">
                         <span className="font-medium">{opt.label}</span>
+                        {recommended && <Badge variant="ok" className="ml-2 align-middle text-[11px] px-1.5 py-0 font-body">{i18nT('components.questionCard.recommended')}</Badge>}
                         {opt.description && <span className="text-muted text-[12px] ml-2">{opt.description}</span>}
+                        {/* Seen here; heard as the option's description (the copy below), so
+                            the option's name stays its label and the badge. */}
+                        {detailId && <span aria-hidden="true" className="block mt-1 space-y-0.5">
+                          {reason && <span className="block text-[12px] text-ok-text break-words" data-testid="question-option-reason">{reason}</span>}
+                          {consequence && <span className="block text-[12px] text-muted break-words" data-testid="question-option-consequence">{consequence}</span>}
+                        </span>}
                       </span>
+                      {detailId && <span id={detailId} hidden>{[reason, consequence].filter(Boolean).join(' ')}</span>}
                     </button>
                   )
                 })}
@@ -567,7 +587,8 @@ function QuestionCard({ questions, askId, onSubmit, draftAnswers, onDismiss, bus
             )}
           </div>
         )}
-        <div className="flex justify-end items-center gap-2">
+        {/* `data-answer-actions`: a host card keeps this row in view while its body scrolls. */}
+        <div className="flex justify-end items-center gap-2" data-answer-actions>
           {onDismiss && (
             <button
               onClick={onDismiss}

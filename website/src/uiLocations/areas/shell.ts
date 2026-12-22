@@ -241,7 +241,8 @@ export const LOCATIONS = {
       en: ['all notifications', 'notification history', 'full inbox'],
       'zh-CN': ['全部通知', '通知历史', '完整收件箱'],
     },
-    placements: [{ surface: 'shell', parent: 'shell.notifications', entry: 'menu' }],
+    // With Smart notification on, the sheet draws the inbox in place of this footer.
+    placements: [{ surface: 'shell', parent: 'shell.notifications', entry: 'menu', requires: [{ kind: 'condition', id: 'smart_notification_off' }] }],
   },
   // Beside the search trigger in the desktop top bar; the phone bar has no such
   // cell. A pressed-state toggle.

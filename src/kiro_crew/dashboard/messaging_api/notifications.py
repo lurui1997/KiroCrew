@@ -36,22 +36,22 @@ async def _feed_write_refusal(request: web.Request, operation: str) -> web.Respo
 
 
 async def api_notifications(request: web.Request) -> web.Response:
+    from kiro_crew.notifications import inbox
+
     state: DashboardState = request.app["state"]
     hidden = _withheld_from(request)
+    notes = list(state._notification_log)
     if hidden is not None:
         # Owner-only notes are withheld from anyone but the machine owner, as the
         # live WebSocket and SSE feeds withhold them. Unread is counted over the
         # notes this view returns.
-        notes = [note for note in state._notification_log if not hidden(note)]
+        notes = [note for note in notes if not hidden(note)]
         if len(notes) != len(state._notification_log):
             _audit_withheld("notification")
-        return web.json_response({"notifications": notes, "unread": unread_count(notes)})
-    return web.json_response(
-        {
-            "notifications": state._notification_log,
-            "unread": unread_count(state._notification_log),
-        }
-    )
+    # A note held while Smart notification was on keeps its own priority once it is off.
+    on = inbox.enabled()
+    notes = inbox.as_served(notes, on=on)
+    return web.json_response({"notifications": notes, "unread": unread_count(notes, on=on)})
 
 
 async def api_notification_delete(request: web.Request) -> web.Response:
@@ -89,6 +89,48 @@ def _withheld_from(request: web.Request) -> Callable[[dict], bool] | None:
     if is_host_owner_dashboard_request(request):
         return None
     return owner_only_note
+
+
+#: The most notes a Clear all or Mark all read may name: twice the store's ring of 200.
+LISTED_MAX = 400
+
+
+async def _listed_notes(request: web.Request) -> frozenset[str] | web.Response | None:
+    """The stored notes a Clear all or Mark all read names (``{"listed": [ts, ...]}``),
+    ``None`` for the whole-feed request, which sends no body, or a 400 answer for any
+    other body: a body that names no readable list never widens to the whole feed."""
+    if not getattr(request, "can_read_body", False):
+        return None
+    try:
+        body = await request.json()
+    except Exception:  # noqa: BLE001 -- not JSON
+        body = None
+    if not isinstance(body, dict):
+        return web.json_response(
+            {"error": "the body must be a JSON object", "code": "invalid_json"}, status=400
+        )
+    listed = body.get("listed")
+    if isinstance(listed, list) and len(listed) <= LISTED_MAX:
+        if all(isinstance(ts, str) and 0 < len(ts) <= 64 for ts in listed):
+            return frozenset(listed)
+    return web.json_response(
+        {"error": f"listed: at most {LISTED_MAX} note ts", "code": "invalid_listed"}, status=400
+    )
+
+
+def _not_listed(
+    listed: frozenset[str], withheld: Callable[[dict], bool] | None
+) -> Callable[[dict], bool]:
+    """The notes a listed action leaves alone: every note but those *listed* that the
+    caller may see (not *withheld*) and that wait on the person (``inbox.is_waiting``),
+    the only notes a Smart notification list shows, whatever the setting is now."""
+    from kiro_crew.notifications import inbox
+
+    return lambda note: (
+        note.get("ts") not in listed
+        or not inbox.is_waiting(note)
+        or (withheld is not None and withheld(note))
+    )
 
 
 def _audit_withheld(event_type: str) -> None:
@@ -132,6 +174,17 @@ async def api_notifications_clear(request: web.Request) -> web.Response:
         return denied
     state: DashboardState = request.app["state"]
     withheld = _withheld_from(request)
+    listed = await _listed_notes(request)
+    if isinstance(listed, web.Response):
+        return listed
+    if listed is not None:
+        # Only the named notes the caller may see; the answer names those cleared.
+        persisted, cleared = await state.clear_visible_notifications(_not_listed(listed, withheld))
+        if not persisted:
+            return _persist_failed()
+        if withheld is not None and any(withheld(note) for note in state._notification_log):
+            _audit_withheld("notifications_clear")
+        return web.json_response({"ok": True, "cleared": [ts for ts in cleared if ts]})
     if withheld is not None and any(withheld(note) for note in state._notification_log):
         # Clear what the caller sees and keep what they are withheld: no whole-feed
         # clear, and no clear broadcast that would empty the owner's. Each cleared
@@ -220,6 +273,36 @@ async def api_notifications_ack_all(request: web.Request) -> web.Response:
         return denied
     state: DashboardState = request.app["state"]
     hidden = _withheld_from(request)
+    listed = await _listed_notes(request)
+    if isinstance(listed, web.Response):
+        return listed
+    if listed is not None:
+        # Only the named notes the caller may see, read in memory now and then written,
+        # as a single Mark read is, so a Mark unread that arrives later wins.
+        leave = _not_listed(listed, hidden)
+        targets = [
+            n
+            for n in state._notification_log
+            if not n.get("acked") and isinstance(n.get("ts"), str) and n["ts"] and not leave(n)
+        ]
+        withheld = hidden is not None and any(hidden(note) for note in state._notification_log)
+        from kiro_crew.dashboard.inbox_settle import acknowledge_then_announce
+
+        if not await acknowledge_then_announce(state, targets):
+            return _persist_failed()
+        acked = [note["ts"] for note in targets]
+        # The named notes the gateway holds unread for this caller: a held one, or one
+        # the write could not reach. The caller puts exactly those back.
+        unread = [
+            n["ts"]
+            for n in state._notification_log
+            if n.get("ts") in listed
+            and not n.get("acked")
+            and not (hidden is not None and hidden(n))
+        ]
+        if withheld:
+            _audit_withheld("notification_ack")
+        return web.json_response({"ok": True, "acked": acked, "unread": unread})
     if hidden is not None:
         # Acknowledge what the caller sees: a note withheld from them keeps its read
         # state, so the ack goes out per entry rather than as "*", once written.

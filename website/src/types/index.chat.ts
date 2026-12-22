@@ -932,6 +932,16 @@ export interface Notification {
    *  on them, so "Silence chats opened by Bots and scheduled jobs"
    *  keeps it audible. */
   asks_user?: boolean
+  /** The choices an `asks_user` note offers, set while Smart notification is on, so
+   *  the inbox folds the note only into a live reply offering the same choices. */
+  asks_options?: string[]
+  /** The stamp of the chat reply the note was cut from (in `slot`), set by the
+   *  gateway while Smart notification is on: the wait it mirrors, so the inbox
+   *  lists that wait once (`sameWait`, the server's `inbox.same_wait`). */
+  reply_ts?: string
+  /** A KAS workflow step's ask this note stands for (set by the gateway): the chat's
+   *  own needs-input wait, so the inbox lists it once, as that chat. */
+  kas_ask?: string
   /** A Crew Mode crew member's approval: the key of the crew member that waits.
    *  `slot` then names its conductor, whose approval card is the only place it is
    *  decided, so the note offers no Approve or Reject of its own. Client-made. */
@@ -941,6 +951,10 @@ export interface Notification {
   deny_override?: boolean
   /** What approving covers for the rest of the session (`sessionAllowLabel`). Client-made. */
   session_allow?: string
+  /** On a local approval row: the request's soft-confirm row or first-use AWS mark,
+   *  each decided only on its chat's own card (`decidedInItsChat`). */
+  soft_confirm?: string
+  aws_first_use?: string
   /** Transcript identity used to resume a closed slot; the slot name alone may name no history. */
   history_key?: string
   // RFC Phase 3: schema-v2 routing + per-channel settings stamps
@@ -968,6 +982,16 @@ export interface Notification {
   /** The dashboard copy for a note the gateway wrote (`NotificationPayload.i18n`).
    *  Persisted rows are untrusted: read it through `noteText`. */
   i18n?: { id: string; params?: Record<string, string | number> }
+  /** Server-stamped while Smart notification is on: `waiting`
+   *  when the note waits on the person (the list Do Not Disturb exempts), `held`
+   *  for every other note, which the gateway then delivers as `passive`. Absent
+   *  on a note stored while Smart notification was off, and on one DnD or a session mute
+   *  silenced. While Smart notification is on, only a `waiting` note is listed anywhere
+   *  (`noteShown`). Reserved, so a producer's meta cannot set it. */
+  inbox?: 'waiting' | 'held'
+  /** A held note's priority from before it was held; with Smart notification off
+   *  the note is shown and counted with it again (`restoreHeldPriorities`). */
+  held_priority?: string | null
 }
 
 /** One row from GET /api/notifications/channels. */

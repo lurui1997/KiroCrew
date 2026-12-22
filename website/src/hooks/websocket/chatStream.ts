@@ -6,7 +6,8 @@ import type { QueryClient } from '@tanstack/react-query'
 import { store, type AppDispatch } from '../../store'
 import { markSlotUnread } from '../../store/dashboardSlice'
 import { sseChatMessage, appendSlotMessage, setSlotStatusDetail, sseToolActivity, markToolReturned, queueEntryQuote, queueEntryBanner, queueEntryKnowledgeEnvelope, selectSlotToolLog } from '../../store/chatSlice'
-import { dispatchMcNotification, APPROVAL_KIND, shouldChimeOnPermissionRow } from '../notificationEvent'
+import { APPROVAL_KIND, shouldChimeOnPermissionRow } from '../notificationEvent'
+import { ring } from '../smartSound'
 import { chatMessageMarksUnread, isMemberThreadSlot, memberThreadRowMarksUnread, noteMemberThreadRow, unreadWatermarkTs } from '../unreadOnAttention'
 import { appsMutingSessions, isSlotMuted } from '../sessionMute'
 import { isTerminalErrorRow, noteTurnErrorRow, takeTurnErrored } from '../turnError'
@@ -75,7 +76,7 @@ export function useChatStream({ dispatch, queryClient, buffers, voice, reconnect
       // toast's title is the crew member's name, and its conductor's row shows
       // the wait (docs/decisions/2026-10-29-crew-member-approvals-notify.md).
       if (data.role === 'permission' && shouldChimeOnPermissionRow({ meta: data.meta, reconnecting: reconnectingRef.current })) {
-        dispatchMcNotification(APPROVAL_KIND)
+        ring(APPROVAL_KIND, { waits: true, slot: data.slot })
         // The same row is the OS toast for a user away from the window: no
         // feed note exists for it, so `useNativeNotification` never sees it.
         // One toast per pending prompt (the tag names slot and request, so

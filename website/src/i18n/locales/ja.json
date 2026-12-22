@@ -5008,6 +5008,29 @@
       },
       "notificationCard": {
         "from_app": "{{name}} から"
+      },
+      "notificationInbox": {
+        "approve_leads_to": "今回のみ承認：この呼び出しが今すぐ実行されます。次に承認が必要な呼び出しでは、また確認されます。",
+        "approve_request_leads_to": "承認：上のリクエストを今すぐ実行します。後で承認が必要なリクエストは、もう一度確認します。",
+        "bell_count_other": "対応待ち {{count}} 件",
+        "brief_background": "経緯",
+        "brief_consequences": "結果",
+        "brief_last_reply": "最後の返信",
+        "brief_truncated": "ここでは省略しています。続きはチャットを開いて確認してください。",
+        "brief_why_you": "あなたが必要な理由",
+        "brief_you_asked": "あなたの依頼",
+        "done": "完了",
+        "done_failed": "「{{title}}」を完了にできませんでした。もう一度お試しください。",
+        "decision_not_taken": "「{{title}}」への判断は反映されませんでした。リクエストは別の場所で判断されたか、先に終了しました。",
+        "brief_load_failed": "この項目の経緯を読み込めませんでした。回答はそのままできます。",
+        "done_unknown": "ここでこれを完了にできるか確認できませんでした。確認できると完了が表示されます。",
+        "empty": "対応待ちのものはありません",
+        "open_chat": "チャットを開く",
+        "reject_leads_to": "今回のみ拒否：この呼び出しは実行されず、エージェントに伝えられます。エージェントは再度確認するか、別の方法を試せます。",
+        "reject_request_leads_to": "却下：このリクエストは実行されず、依頼元には却下されたことが伝えられます。",
+        "row_meta": "{{chat}} · {{time}}",
+        "title": "あなたの対応待ち",
+        "waiting_title": "返信待ち"
       }
     },
     "onboardingChapterShell": {
@@ -5355,7 +5378,8 @@
       "question_x_of_y": "質問 {{current}} / {{total}}",
       "submit": "送信",
       "select_one_rule": "オプションを1つ選択してください。もう一度選択すると解除されます。",
-      "select_many_rule": "オプションを1つ以上選択してください。"
+      "select_many_rule": "オプションを1つ以上選択してください。",
+      "recommended": "おすすめ"
     },
     "queueStack": {
       "cancel_and_move_back_to_input": "キャンセルして入力に戻る",
@@ -7494,6 +7518,8 @@
       "select_pick_named": "お尋ねのものは「{{name}}」です。",
       "predicate_goal_loop_running": "このチャットでは目標ループが動いていないので、一時停止するものはありません。",
       "predicate_monitor_running": "このチャットを見守っているモニターはないので、停止するものはありません。",
+      "predicate_smart_notification_off": "スマート通知がオンなので、ベルにはあなたを待っているものだけが表示され、「受信トレイを開く」はありません。すべての通知を見るには、設定 → 通知でオフにしてください。",
+      "predicate_smart_notification_on": "スマート通知がオフなので、ベルにはすべての通知が表示されます。あなたを待っているものだけを表示するには、設定 → 通知でオンにしてください。",
       "select_the_only_one_tick": "この一覧で唯一の「{{name}}」のチェックボックスをオンにしてください。オンにするとガイドが続きます。",
       "select_the_only_one_app": "この一覧で唯一のアプリ「{{name}}」の ⋯ メニューを開いてください。メニューを開くとガイドが続きます。"
     },
@@ -17608,6 +17634,9 @@
         "owner_only": "リモートのクルーを管理できるのは Crew のオーナーだけです。"
       },
       "notificationsPanel": {
+        "smart_notification": "スマート通知",
+        "smart_notification_hint": "ベルには、すべてのチャットのうち承認・質問・選択など、あなたの対応を待っているものだけが表示され、その場で一つずつ対応できます。",
+        "smart_notification_save_failed": "スマート通知を保存できませんでした。もう一度お試しください。",
         "deliver_floor_all": "すべての優先度",
         "deliver_floor_critical": "緊急のみ",
         "deliver_floor_default": "デフォルトと緊急",

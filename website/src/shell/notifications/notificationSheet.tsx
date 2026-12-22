@@ -1,4 +1,4 @@
-import { lazy, Suspense, useEffect, useState, useCallback, useMemo, useRef, type HTMLAttributes } from 'react'
+import { lazy, Suspense, useEffect, useState, useCallback, useMemo, useRef, type HTMLAttributes, type MutableRefObject } from 'react'
 import { createPortal } from 'react-dom'
 import { OverlayPortal, useCloseWhenCrewHidden, useLocalCrewHidden } from '../../components/overlayRoot'
 import { useLocation, useNavigate, useNavigationType } from 'react-router-dom'
@@ -26,7 +26,11 @@ import { recordEvent } from '../../rum'
 import { i18nT } from '../../i18n/t'
 import { uiLocation } from '../../uiLocations/uiLocation'
 import { whenIdle } from '../../lib/whenIdle'
-import { loadNotificationDetail, loadNotificationFeed } from '../../components/notifications/notificationSheetLoad'
+import { useContainerWidth } from '../../hooks/useContainerWidth'
+import { loadNotificationDetail, loadNotificationFeed, loadNotificationInbox } from '../../components/notifications/notificationSheetLoad'
+import type { NotificationInboxData } from '../../components/notifications/useNotificationInbox'
+import { useInboxLeaves } from '../../components/notifications/useInboxLeaves'
+import { useShownNotes } from '../../components/notifications/useShownNotes'
 
 // The sheet's feed and detail card are not on the dashboard's first load:
 // they are warmed once the page is idle after boot (notificationSheetLoad.ts),
@@ -36,6 +40,13 @@ import { loadNotificationDetail, loadNotificationFeed } from '../../components/n
 // other crash inside it.
 const NotificationFeed = lazy(() => loadNotificationFeed())
 const NotificationDetailPanel = lazy(() => loadNotificationDetail())
+const NotificationInbox = lazy(() => loadNotificationInbox())
+/** The narrowest pane that holds the 400px list, its 8px gap and a card worth reading beside it. */
+export const INBOX_CARD_BESIDE_MIN_PX = 400 + 8 + 420
+/** The inbox's backing wears the detail card's material: the opaque card surface,
+ *  its border, radius and shadow, so nothing on the page reads through. */
+export const INBOX_BACKING_CLASS = 'bg-card border border-border rounded-xl shadow-xl'
+const NotificationInboxCard = lazy(() => loadNotificationInbox().then(m => ({ default: m.NotificationInboxCard })))
 /** At most this long after boot, the feed and detail card are warmed. */
 const SHEET_WARM_IDLE_TIMEOUT_MS = 3000
 
@@ -120,10 +131,10 @@ function isSheetBackgroundPress(target: Element, e: MouseEvent): boolean {
  * press, Escape, a route change) and the once-per-selection auto-ack. The bell
  * button itself, and the unread badge on it, stay with the bell in `topbar/shellHeader.tsx`.
  */
-export function useNotificationSheet() {
+export function useNotificationSheet(inboxMode = false) {
   const location = useLocation()
   const dispatch = useAppDispatch()
-  const items = useAppSelector(s => s.notifications.items)
+  const items = useShownNotes()
   const isMobile = useIsMobile()
   /**
    * ONE phase value, not an `open` + `closing` pair (mirrors the shell's mobile nav
@@ -137,6 +148,9 @@ export function useNotificationSheet() {
    * dismiss and it opened again". A phase cannot disagree with itself: anything
    * other than `closed` means the sheet is on screen.
    */
+  /** Smart notification: the inbox item whose detail card is open, by its id. The
+   *  card sits in the detail panel's slot, so it shares its Escape step. */
+  const [inboxOpenId, setInboxOpenId] = useState<string | null>(null)
   const [phase, setPhase] = useState<'closed' | 'open' | 'closing'>('closed')
   // Read by the handlers, which must see the phase this tap produced rather than
   // the one their closure was rendered with.
@@ -145,6 +159,9 @@ export function useNotificationSheet() {
   const open = phase === 'open'
   const closing = phase === 'closing'
   const [selectedTs, setSelectedTs] = useState<string | null>(null)
+  // The inbox's counterpart of a selection: the note a banner tap opened the
+  // sheet on, whose row the inbox opens. Never a selection, so never an ack.
+  const [revealTs, setRevealTs] = useState<string | null>(null)
   const containerRef = useRef<HTMLDivElement>(null)
   const popoverRef = useRef<HTMLDivElement>(null)
   const bellRef = useRef<HTMLButtonElement>(null)
@@ -218,6 +235,8 @@ export function useNotificationSheet() {
     phaseRef.current = 'closing'
     setPhase('closing')
     setSelectedTs(null)
+    setRevealTs(null)
+    setInboxOpenId(null)
     takeOverDrawer(sheetX)
     animateDrawer(sheetX, parkedOffset(), () => {
       phaseRef.current = 'closed'
@@ -238,6 +257,8 @@ export function useNotificationSheet() {
     phaseRef.current = 'open'
     setPhase('open')
     setSelectedTs(null)
+    setRevealTs(null)
+    setInboxOpenId(null)
     takeOverDrawer(sheetX)
     animateDrawer(sheetX, 0)
     recordEvent('notifications_open', { source: 'topbar' })
@@ -256,21 +277,22 @@ export function useNotificationSheet() {
   const openPanelOn = useCallback((ts: string) => {
     if (crewHidden || relayCovered) dispatch(setActiveId(null))
     openPanel()
-    setSelectedTs(ts)
-  }, [openPanel, crewHidden, relayCovered, dispatch])
+    if (inboxMode) setRevealTs(ts)
+    else setSelectedTs(ts)
+  }, [openPanel, crewHidden, relayCovered, dispatch, inboxMode])
   // Lives with the bell because it reads the bell's notes: a cron run's note is
   // read when the user opens its chat or it arrives while a pane shows that
   // chat (#23564), never behind a remote Crew, while a crew window covers the
   // pane (ChatPaneChrome draws it over the transcript without unmounting it),
-  // or while this sheet covers it: its detail card is opaque and spans the page
-  // from the gutter to the sheet, and on a phone the sheet itself is the whole
+  // or while this sheet covers it: its detail card (the feed's, or Smart
+  // notification's inbox card) is opaque and spans the page from the gutter to the sheet, and on a phone the sheet itself is the whole
   // width. OPEN only, never while closing: every jump out of the sheet ("Go to
   // chat", a row's link) closes it in the same gesture that opens the chat, and
   // the transcript it uncovers is what the user is looking at. The bell lives
   // in the main document only, where the crew-window cover shows exactly while
   // a target is stored.
   const crewWindowOpen = useCrewWindow() !== null
-  const sheetCovers = open && (selected !== null || isMobile)
+  const sheetCovers = open && (selected !== null || inboxOpenId !== null || isMobile)
   useAckCronNotesInView({ hidden: crewHidden || crewWindowOpen || sheetCovers })
 
   // See NC_CLOSE_BACKSTOP_MS: `animateDrawer`'s arrival callback owns the
@@ -380,6 +402,12 @@ export function useNotificationSheet() {
     // An armed Clear control disarms on its own Escape.
     if (e.target instanceof Element && e.target.closest('[data-escape-owner]')) return 'yield'
     if (selectedTs) setSelectedTs(null)
+    else if (inboxOpenId) {
+      // The card first, then the sheet: focus goes back to the row it showed.
+      const id = inboxOpenId
+      setInboxOpenId(null)
+      popoverRef.current?.querySelector<HTMLElement>(`[data-inbox-item="${CSS.escape(id)}"] [data-inbox-toggle]`)?.focus()
+    }
     // Escape is the keyboard dismissal, so return focus to the trigger.
     // The pointer paths deliberately do NOT do this: at pointerdown the
     // click's own focus move hasn't happened yet, so forcing focus here
@@ -402,7 +430,7 @@ export function useNotificationSheet() {
 
   const toggle = () => { if (phaseRef.current === 'closed') openPanel(); else closePanel() }
   return {
-    items, isMobile, phase, open, closing, selectedTs, setSelectedTs, selected,
+    items, isMobile, phase, open, closing, selectedTs, setSelectedTs, selected, revealTs, inboxOpenId, setInboxOpenId,
     containerRef, popoverRef, bellRef, sheetRef, sheetX, leavingProps,
     closePanel, openPanelOn, toggle,
   }
@@ -410,7 +438,11 @@ export function useNotificationSheet() {
 
 /** The sheet, portalled into the owning pane's overlay root, and the
  *  live-arrival banner, portalled to `<body>` so it shows over every Crew. */
-export function NotificationSheet({ sheet }: { sheet: ReturnType<typeof useNotificationSheet> }) {
+export function NotificationSheet({ sheet, inbox = null }: {
+  sheet: ReturnType<typeof useNotificationSheet>
+  /** The bell's inbox while Smart notification is on; drawn in the feed's place. */
+  inbox?: NotificationInboxData | null
+}) {
   const navigate = useNavigate()
   // Every in-app jump out of this popover runs inside the gate — the inbox
   // link, and the crash fallback's agent hand-off (through the button's own
@@ -424,16 +456,32 @@ export function NotificationSheet({ sheet }: { sheet: ReturnType<typeof useNotif
   useEffect(() => whenIdle(() => {
     loadNotificationFeed({ demanded: false }).catch(() => {})
     loadNotificationDetail({ demanded: false }).catch(() => {})
+    loadNotificationInbox({ demanded: false }).catch(() => {})
   }, SHEET_WARM_IDLE_TIMEOUT_MS), [])
   const {
-    isMobile, phase, open, closing, selectedTs, setSelectedTs, selected,
+    isMobile, phase, open, closing, selectedTs, setSelectedTs, selected, revealTs, inboxOpenId, setInboxOpenId,
     popoverRef, bellRef, sheetRef, sheetX, leavingProps, closePanel, openPanelOn,
   } = sheet
+  const inboxLeaves = useInboxLeaves(closePanel)
+  // Smart notification's card sits beside the list only where both fit: the
+  // sheet's pane, not only the viewport, decides (a narrow split pane on a wide
+  // screen gets the phone layout). Before the first measure the pane reads wide,
+  // but the first card opens by itself only once the width is measured: a pane
+  // that turns out narrow lands on the list.
+  const [paneRef, paneWidth] = useContainerWidth<HTMLDivElement>()
+  const cardBeside = !isMobile && (paneWidth === null || paneWidth >= INBOX_CARD_BESIDE_MIN_PX)
+  const openItem = inbox && inboxOpenId ? inbox.items.find(item => item.id === inboxOpenId) ?? null : null
+  const closeCard = useCallback(() => {
+    const id = inboxOpenId
+    setInboxOpenId(null)
+    // Back to the row the card showed, as Escape does.
+    if (id) requestAnimationFrame(() => popoverRef.current?.querySelector<HTMLElement>(`[data-inbox-item="${CSS.escape(id)}"] [data-inbox-toggle]`)?.focus())
+  }, [inboxOpenId, setInboxOpenId, popoverRef])
   return (
     <>
     {(open || closing) && <OverlayPortal>
       <div
-        ref={popoverRef}
+        ref={el => { (popoverRef as MutableRefObject<HTMLDivElement | null>).current = el; paneRef(el) }}
         // A relay Crew pane hides under it (lib/relayCrewPanes.ts).
         data-relay-pane-overlay=""
         // Anchored 48px below the viewport top, which the shell has pushed
@@ -520,9 +568,25 @@ export function NotificationSheet({ sheet }: { sheet: ReturnType<typeof useNotif
             aria-hidden="true"
             className="absolute inset-y-0 -left-20 right-0 -z-10 pointer-events-none bg-black/[.02] backdrop-blur-[2px] [mask-image:linear-gradient(to_right,transparent,black_80px)] [-webkit-mask-image:linear-gradient(to_right,transparent,black_80px)]"
           />
-          <div className="flex-1 min-h-0 px-3 py-2 flex flex-col">
+          {/* Smart notification's backing. The inbox is short by design (often one
+              to three rows), so the see-through column the feed fills with its rows
+              would leave most of the page readable through it. The detail card's
+              own material backs the column over its whole height, and, with the
+              card open beside it, reaches under the card's edge so the gap between
+              the two shows no page. It takes presses, so a press on it (the gap
+              beside the card included, which lies outside the sheet's own box)
+              is a press on the sheet's background: it dismisses at click
+              (`isSheetBackgroundPress`) and never reaches the hidden page under it. */}
+          {inbox && <div
+            aria-hidden="true"
+            data-testid="notification-inbox-backing"
+            className={`absolute inset-y-0 right-0 ${openItem && cardBeside ? '-left-4' : 'left-0'} -z-10 ${closing ? 'pointer-events-none' : 'pointer-events-auto'} ${INBOX_BACKING_CLASS}`}
+          />}
+          {/* The inbox card laid over the whole sheet hides the list: it leaves
+              the tab order and the accessibility tree until Back. */}
+          <div className="flex-1 min-h-0 px-3 py-2 flex flex-col" {...(inbox && openItem && !cardBeside ? { inert: '', 'aria-hidden': true } as HTMLAttributes<HTMLDivElement> : {})}>
             <Suspense fallback={null}>
-            <NotificationFeed
+            {inbox ? <NotificationInbox inbox={inbox} revealTs={revealTs} openId={inboxOpenId} onOpen={setInboxOpenId} autoOpen={cardBeside && paneWidth !== null} {...inboxLeaves} /> : <NotificationFeed
               variant="mac"
               header={
                 <div className="flex items-center px-1 pb-1.5">
@@ -542,7 +606,7 @@ export function NotificationSheet({ sheet }: { sheet: ReturnType<typeof useNotif
               }
               selectedTs={selectedTs}
               onSelect={n => setSelectedTs(n.ts)}
-            />
+            />}
             </Suspense>
           </div>
         </div>
@@ -551,7 +615,9 @@ export function NotificationSheet({ sheet }: { sheet: ReturnType<typeof useNotif
             the portal teardown when the popover closes and throws removeChild.
             Material, not background: it is an opaque card, so a press on it
             keeps the sheet like a press on a row does. */}
-        {selected && (
+        {/* The feed's detail, only while the feed is drawn: a selection made there
+            before Smart notification turned on is not the inbox's card. */}
+        {selected && !inbox && (
           // The card's frame waits with its body, so a first open draws no empty card.
           <Suspense fallback={null}>
           <div
@@ -565,6 +631,21 @@ export function NotificationSheet({ sheet }: { sheet: ReturnType<typeof useNotif
               // pathname stays /chat (#23564).
               onLeave={closePanel}
             />
+          </div>
+          </Suspense>
+        )}
+        {/* Smart notification's detail card, in the same slot and frame: beside the
+            list where both fit, else over the whole sheet with a way back. Keyed
+            on the item, so the next item's card opens at its top, never at the
+            scroll offset the last one was left at. */}
+        {inbox && openItem && (
+          <Suspense fallback={null}>
+          <div
+            data-nc-material
+            data-testid="notification-inbox-card-slot"
+            className={`absolute top-0 bottom-0 pointer-events-auto ${cardBeside ? 'left-0 right-[408px]' : 'left-0 right-0'} bg-card border border-border rounded-xl shadow-xl overflow-hidden`}
+          >
+            <NotificationInboxCard key={inbox.keys.get(openItem.id) ?? openItem.id} item={openItem} inbox={inbox} onBack={cardBeside ? undefined : closeCard} {...inboxLeaves} />
           </div>
           </Suspense>
         )}

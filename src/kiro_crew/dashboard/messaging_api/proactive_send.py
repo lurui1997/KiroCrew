@@ -1019,10 +1019,18 @@ async def _deliver_send_message_fallback(
     publisher = None if options else attribution_session or None
     # The link back to the sender stays even then: a question is where it is needed most.
     session_meta: dict[str, Any] | None = _publishing_session_meta(state, attribution_session)
+    from kiro_crew.notifications import inbox
+
+    asks_options: tuple[str, ...] = ()
     # Marked for the dashboard too, so its own quieting of worker chats keeps
     # this note audible as the publisher mute above does.
     if options:
         session_meta = {**(session_meta or {}), "asks_user": True}
+        # With Smart notification on the bell folds this note into the chat's live
+        # [OPTIONS:] item only when that item offers these same choices, so
+        # answering a different question never reads this one (``notificationInboxModel``).
+        if inbox.enabled():
+            asks_options = inbox.asks_options_for(options)
     # No widget on the bell or either channel path, so a parsed [OPTIONS:]
     # trailer is re-attached as a numbered list rather than dropped: the user
     # still learns the choices exist and can answer by typing one. Built from
@@ -1058,6 +1066,8 @@ async def _deliver_send_message_fallback(
         member=member,
         publisher_session=publisher,
         dnd_exempt=bool(options),
+        # Only when it names choices, so a note that names none is published as before.
+        **inbox.wait_fields(asks_options=asks_options),
     )
     # Many sessions and crons share one owner DM, so a proactive message there
     # says who sent it. The own-conversation leg below labels only a cron: a

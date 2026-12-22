@@ -71,6 +71,31 @@ def answerable_options(questions: Any) -> tuple[str, list[str]] | None:
     return text, labels
 
 
+#: The most characters of the card's background a chat-app note carries.
+BRIEF_BACKGROUND_MAX = 600
+
+
+def brief_lines(brief: Mapping[str, Any] | None, question: Any) -> list[str]:
+    """The lines a chat-app note adds for a card's brief: its background (cut to
+    :data:`BRIEF_BACKGROUND_MAX`), why the person is needed, and *question*'s
+    recommendation with its reason. ``[]`` for a card that has none of them."""
+    lines: list[str] = []
+    background = str((brief or {}).get("background") or "")
+    if background:
+        if len(background) > BRIEF_BACKGROUND_MAX:
+            background = background[: BRIEF_BACKGROUND_MAX - 1] + "…"
+        lines.append(background)
+    why_you = str((brief or {}).get("why_you") or "")
+    if why_you:
+        lines.append(f"Why you: {why_you}")
+    recommended = question.get("recommended") if isinstance(question, Mapping) else None
+    if isinstance(recommended, str) and recommended:
+        reason = question.get("recommended_reason")
+        tail = f" ({reason})" if isinstance(reason, str) and reason else ""
+        lines.append(f"Recommended: {recommended}{tail}")
+    return lines
+
+
 def bind_pending_question(
     state: Any, ask_id: str, session_key: str, questions: Any, ttl_s: float
 ) -> tuple[str, list[str]]:
@@ -130,8 +155,12 @@ def publish_pending_question(
     questions: Any,
     session_title: str = "",
     ttl_s: float = 0.0,
+    brief: Mapping[str, Any] | None = None,
 ) -> dict[str, Any] | None:
     """Hand one pending-question note to the notification bridge. Never raises.
+
+    *brief* is the card's redacted ``{background, why_you}``; with a single
+    question's recommendation it is added to the note's body (:func:`brief_lines`).
 
     Returns the note handed over, or None when the preview is off, the gateway has
     no bridge, or the note could not be built.
@@ -152,6 +181,7 @@ def publish_pending_question(
         count = len(questions) if isinstance(questions, list) else 0
         where = f" in {session_title}" if session_title else ""
         body = text if isinstance(text, str) and count == 1 else f"{count} questions are waiting."
+        body = "\n\n".join([body, *brief_lines(brief, first if count == 1 else None)])
         meta: dict[str, Any] = {
             PRODUCER_KEY: PRODUCER,
             ASK_KEY: ask_id,

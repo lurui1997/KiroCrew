@@ -40,6 +40,8 @@ export const UI_CONDITIONS = {
   has_unread_notifications: 'at least one notification is unread',
   notification_selected: 'a notification is open in the detail panel (select it in the list)',
   notification_read: 'the open notification is already read (opening one marks it read; an unread one shows Mark read here instead)',
+  smart_notification_off: 'Smart notification is off (Settings → Notifications); while it is on, the bell lists only what waits on you',
+  smart_notification_on: 'Smart notification is on (Settings → Notifications)',
   // Crewmates
   crewmate_selected: 'a Bot is selected in the list',
   no_crewmates: 'no Bot exists yet',
@@ -192,6 +194,8 @@ export const UI_RUNTIME_PREDICATES = [
   'phone_connect_available',
   'goal_loop_running',
   'monitor_running',
+  'smart_notification_off',
+  'smart_notification_on',
 ] as const satisfies readonly UiConditionId[]
 
 export type UiRuntimePredicateId = typeof UI_RUNTIME_PREDICATES[number]
@@ -201,10 +205,12 @@ export type UiRuntimePredicateId = typeof UI_RUNTIME_PREDICATES[number]
  * monitor button knows whether a loop or monitor runs). The generator moves
  * one on a location onto its opener's step, and the guide does not point at
  * that opener while it is unmet: it says there is nothing to stop instead of
- * opening an empty panel. Mirrors `OPENER_FACT_PREDICATES` in
+ * opening an empty panel. The bell reports which of its two bodies the
+ * Smart notification setting draws (the feed's Open inbox, or the inbox list),
+ * so the guide does not open it onto the other one. Mirrors `OPENER_FACT_PREDICATES` in
  * `scripts/lib/ui-index-guide.mjs`.
  */
-export const UI_OPENER_FACT_PREDICATES = ['goal_loop_running', 'monitor_running'] as const satisfies readonly UiRuntimePredicateId[]
+export const UI_OPENER_FACT_PREDICATES = ['goal_loop_running', 'monitor_running', 'smart_notification_off', 'smart_notification_on'] as const satisfies readonly UiRuntimePredicateId[]
 
 /**
  * Selection scopes: a condition that holds once the person picks one entity
@@ -271,4 +277,5 @@ export const UI_CONDITION_OPPOSITES = [
   ['sessions_board_view', 'sessions_list_view'],
   ['mouse_input', 'touch_input'],
   ['terminal_docked_bottom', 'terminal_docked_right'],
+  ['smart_notification_off', 'smart_notification_on'],
 ] as const satisfies readonly (readonly [UiConditionId, UiConditionId])[]
