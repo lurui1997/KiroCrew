@@ -1038,6 +1038,47 @@ class TestSegmentFlushRecords:
             content, _ = self._flush([text])
             assert content == once
 
+    def test_a_delta_cut_before_a_doubled_quote_saves_the_text_after_tag(self):
+        """A ``$env:`` value cut where its doubled quote opens the next delta: the
+        delta writes ``[REDACTED: credential]``, the whole text masks on past it with
+        ``[REDACTED: credential and text after it]``, and the reply is saved with that
+        tag, not withheld over the tag's own words. A reply cut elsewhere on a JSON line
+        never saves the value."""
+        from kiro_crew.security.redaction_structured.model import TEXT_AFTER_TAG
+
+        for deltas in (
+            ["Run $env:API_KEY = 'abcdefgh'", "'xyz'; ./deploy.ps1"],
+            ["Run $env:API_KEY='abcdefgh'", "'xyz'; ./deploy.ps1"],
+            ['{"command": "$env:API_KEY = \'abcdefgh\'', "'x'; run\"}"],
+        ):
+            content, _ = self._flush(deltas)
+            assert TEXT_AFTER_TAG in content and "abcdefgh" not in content, content
+        # A piece cut inside a JSON-escaped closing quote is read as the whole text reads it.
+        for value in ("abcdefgh1234", "your-api-key"):
+            content, _ = self._flush(
+                [f'Args {{"command": "$env:API_KEY=\\"{value}\\', '"; ./deploy.ps1", "n": 1}']
+            )
+            assert content != chat_runner._SEGMENT_UNCHECKED_TEXT and "abcdefgh1234" not in content
+        # Each piece is read on its own. One that ends inside, or right after, the JSON string
+        # after the drive's string is incomplete, and one that opens at the drive opens with no
+        # bracket or quote, so it is no JSON: either masks to its line end where the whole text
+        # ends the mask with the drive's JSON string. A piece that opens after the line's first
+        # character still reads as JSON. Each reply is withheld or saved with nothing a delta
+        # hid, never with the value.
+        for text in (
+            '{"command": "$env:API_KEY = \\"ab`\\"cdefgh\\"; ./deploy.ps1", "cwd": "C:/w"}',
+            '{"command": "$env:API_KEY=\'ab\'\'cdefgh\'; ./deploy.ps1", "cwd": "C:/w"}',
+            '["pwsh", "-c", "$env:API_KEY = \'ab\'\'cdefgh\'; ./deploy.ps1", "-NoProfile"]',
+        ):
+            start = text.index("$env:")
+            after = text.index('", "', start) + 4
+            for cut in range(
+                after, min(i for i in range(after, len(text)) if text[i] in ":,]") + 1
+            ):
+                self._assert_saves_nothing_a_delta_hid([text[:cut], text[cut:]], "cdefgh")
+            for cut in (1, start):
+                self._assert_saves_nothing_a_delta_hid([text[:cut], text[cut:]], "cdefgh")
+
     def test_many_glued_unrelated_placeholders_save_without_recursion(self):
         """1,100 glued placeholders for another host before a presigned link
         cut at ``&X-Amz-Signature``: the flush finishes and saves no signature."""

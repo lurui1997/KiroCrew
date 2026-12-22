@@ -18,7 +18,15 @@ The input the key sits in decides how the value is read:
   ``*``), separator ``=`` or ``:``; ``KEY=value`` glued after a blank, ``;``, ``&``,
   ``|``, ``(``, ``,``, a quote, ``[`` or ``{``, or after ``:`` (a log line's
   ``LEVEL:logger:`` lead), an unquoted value only, which also ends at a ``:`` (after
-  PowerShell's ``$env:`` drive a quoted one too, read as after ``export``);
+  PowerShell's ``$env:`` drive a quoted one too, with any run of blanks or none on either
+  side of the ``=`` (a written ``\\t``, JSON's tab, a blank there): a plain literal of at
+  most 512 characters, with no quote, backtick or backslash before its closing quote and no
+  quote of that quote's family right after it, or one the end of the text cuts before any
+  of them, and one flat ``"$( ... )"`` (:func:`_one_subexpression`), read as after
+  ``export``; any other masked from its opening quote to the end of its line, or, in a JSON
+  record, of the JSON string the drive sits in, at most 512 characters and never past the
+  next ``$env:`` assignment of a quoted value, by ``[REDACTED: credential and text after
+  it]``, and read as after ``export`` when that holds fewer than 6);
   ``KEY = value`` after a blank on a longer line; or, for a gate that reads a fixed
   shape (``aws_secret_40``, ``b64_run``), ``KEY: value`` or ``KEY=value`` anywhere on a
   line (a table cell ``| *SecretAccessKey:* ...``, a URL query, an HTML element's text
@@ -38,6 +46,8 @@ from __future__ import annotations
 import unicodedata
 from bisect import bisect_right
 
+from kiro_crew.default_ignorable import DEFAULT_IGNORABLE
+
 from .charsets import (
     ALNUM,
     B64STD,
@@ -52,7 +62,7 @@ from .charsets import (
     run_start,
 )
 from .checks import is_placeholder, reads_as_example_words
-from .model import PLAN_TAGS, TAIL_B64RUN, Hit
+from .model import PLAN_TAGS, TAIL_B64RUN, TEXT_AFTER_TAG, Hit
 from .table import TABLE, KnownKeyRow
 
 LEAD_MAX = 64
@@ -74,6 +84,18 @@ _ELIDED_VENDOR_PREFIXES = frozenset(
     if len(p) >= 3  # a one- or two-character prefix (``M``, ``AC``, a digit) names no vendor
 )
 LITERAL_MAX = 512
+# What a plain literal on the ``$env:`` drive holds none of: a quote (also one of the curly
+# quotes PowerShell reads as one), a backtick, a backslash or a line end (:func:`_plain_close`).
+_DRIVE_STOPS = frozenset("'\"`\\\u2018\u2019\u201a\u201b\u201c\u201d\u201e\r\n")
+# What a flat subexpression ``$( ... )`` on the drive holds none of: a quote, a backtick, a
+# ``$``, a bracket or a line end (:func:`_one_subexpression`).
+_FLAT_STOPS = (_DRIVE_STOPS - {"\\"}) | frozenset("$()[]{}")
+# PowerShell's two quote families, single and double: the quotes that end a string a drive
+# value opens with a quote of the family (as written, curly, or full-width, which the CJK pass
+# reads as one), any two of which in a row are one quote written doubled (:func:`_plain_close`).
+_SINGLE_CLOSERS = frozenset("'\u2018\u2019\u201a\u201b\uff07")
+_DOUBLE_CLOSERS = frozenset('"\u201c\u201d\u201e\uff02')
+_HEX = frozenset("0123456789abcdefABCDEF")
 # An unquoted literal ends at a blank, a separator another field starts after, or a quote.
 _LITERAL_STOPS = frozenset(" \t\r\n;&,\"'")
 # Later on a line, other than after ``;``, it also ends at a closing bracket
@@ -86,8 +108,8 @@ _COLON_STOPS = _INLINE_STOPS | frozenset(":")
 # a binding or a pattern (``:api-key="apiKey"``, ``s:token="[^"]*":...:``), ``=>`` is a
 # Ruby hash key (``{:password=>pw}``) and ``=|`` ends a search's alternative
 # (``grep -E 'ERROR:db:password=|ERROR:db:token='``). After PowerShell's ``$env:`` drive a
-# quoted value is read as after ``export``, but not a double-quoted whole scoped variable
-# (``"$env:OTHER"``), or one the drive's string closes before (:func:`_quoted_on_the_env_drive`).
+# quoted value is read by :func:`_drive_value`, but not one the drive's string closes
+# before (:func:`_quoted_on_the_env_drive`).
 _AFTER_COLON_UNREAD = frozenset(">|\"'\\")
 # An unquoted value holding one of these is an expression (a call, an index, a block).
 _CODE_CHARS = frozenset("()[]{}")
@@ -213,6 +235,16 @@ class _Reader:
         self.cjk = orig is not None
         self.n = len(text)
         self.final = final
+        # Read once, when a drive value is masked (:func:`_json_line`): where each line
+        # starts, and per line start where its JSON strings open and close.
+        self.line_starts: list[int] | None = None
+        self.json_lines: dict[int, tuple[list[int], int, bool]] = {}
+        # Per JSON string close a drive value's mask may end at on a line not read back
+        # (:func:`_json_after`): where the line after it stops reading as JSON, and whether it
+        # is JSON up to there.
+        self.json_after: dict[int, tuple[int, bool]] = {}
+        # Where each drive value masked past a plain literal starts (:func:`_drive_value`).
+        self.past_literal: set[int] = set()
 
     def at(self, j: int) -> str:
         if j < self.n:
@@ -229,13 +261,40 @@ class _Reader:
             raise _More
         return ""
 
-    def blanks(self, j: int, at_least: int = 0) -> int | None:
-        k = j
-        while self.at(k) in _BLANKS and self.at(k) != "":
-            k += 1
-            if k - j > MAX_BLANKS:
+    def blanks(
+        self,
+        j: int,
+        at_least: int = 0,
+        escaped_tab: bool = False,
+        whole: bool = False,
+        until: int | None = None,
+    ) -> int | None:
+        """Where the blanks at *j* end, or None past :data:`MAX_BLANKS` of them; with
+        *escaped_tab*, a written ``\\t`` is one too. With *whole*, or *until*, the whole run
+        is read, except that a run the end of a streamed piece cuts past :data:`MAX_BLANKS`
+        is not read, as it would not be without *whole*, so a stream holds it as far as
+        without; with *until*, None once the run goes past it."""
+        k, count = j, 0
+        while True:
+            try:
+                ch = self.at(k)
+                tab = escaped_tab and ch == "\\" and self.at(k + 1) == "t"
+            except _More:
+                if count > MAX_BLANKS:
+                    return None
+                raise
+            if ch in _BLANKS and ch != "":
+                k += 1
+            elif tab:
+                k += 2
+            else:
+                break
+            count += 1
+            if until is not None and k > until:
                 return None
-        return k if k - j >= at_least else None
+            if count > MAX_BLANKS and not whole and until is None:
+                return None
+        return k if count >= at_least else None
 
 
 def _reads_as_code(value: str, key: str, context: str) -> bool:
@@ -485,26 +544,359 @@ def _one_scoped_variable(rd: _Reader, vs: int, closer: str) -> bool:
     return _closes(rd, e, closer)
 
 
-def _quoted_on_the_env_drive(rd: _Reader, ks: int, ke: int) -> bool:
+def _quoted_on_the_env_drive(rd: _Reader, ks: int, vs: int) -> bool:
     """Whether the ``:`` before a key ends PowerShell's ``$env`` drive (``$Env``, ``$ENV``)
-    and the value after its ``=`` opens with ``'``, ``"`` or ``\\"`` (``$env:API_KEY='...'``),
-    to be read as after ``export``; not when the drive's string closes right after the ``=``
-    or the value's opening quote (``"$env:PASSWORD=" + pw``, ``"$env:API_KEY='" + key``), nor
-    for a double-quoted whole scoped variable such as ``"$env:OTHER"``, which is not read."""
+    and the value at *vs*, after the ``=``, opens with ``'``, ``"`` or ``\\"``
+    (``$env:API_KEY='...'``, ``$env:API_KEY = '...'``), to be read by :func:`_drive_value`;
+    not when the drive's string closes where the value opens or right after its opening
+    quote (``"$env:PASSWORD=" + pw``, ``"$env:API_KEY='" + key``)."""
     ds = ks - 5
     if ds < 0 or ascii_lower(rd.text[ds : ks - 1]) != "$env":
         return False
-    after = rd.at(ke + 1)
-    if after == "\\" and rd.at(ke + 2) == '"':
+    after = rd.at(vs)
+    if after == "\\" and rd.at(vs + 1) == '"':
         opener = '\\"'
     elif after in ("'", '"'):
         opener = after
     else:
         return False
-    if opener != "'" and _one_scoped_variable(rd, ke + 1 + len(opener), opener):
-        return False
-    ends = (ke, ke + len(opener))
+    ends = (vs - 1, vs - 1 + len(opener))
     return not ds or not any(_closes_its_string(rd.text, ds, e, rd.text[ds - 1]) for e in ends)
+
+
+def _quote_of(rd: _Reader, j: int, family: frozenset[str], in_json: bool) -> bool:
+    """Whether a quote of *family* starts at *j*, as written or JSON-escaped (``\\"``, or a
+    ``\\u`` escape such as ``\\u2019``, which ``json.dumps`` writes for a curly quote); in a
+    JSON string (*in_json*), a ``"`` as written ends that string, so it is none."""
+    ch = rd.raw(j)
+    if ch != "\\":
+        return ch in family and not (in_json and ch == '"')
+    ch = rd.raw(j + 1)
+    if ch != "u":
+        return ch == '"' and ch in family
+    code = "".join(rd.raw(j + k) for k in range(2, 6))
+    return len(code) == 4 and all(c in _HEX for c in code) and chr(int(code, 16)) in family
+
+
+def _plain_close(rd: _Reader, cs: int, closer: str) -> bool:
+    """Whether the drive value from *cs* is one plain literal of at most
+    :data:`LITERAL_MAX` characters: no quote, backtick or backslash (:data:`_DRIVE_STOPS`)
+    before its *closer* on its line, and no quote of the *closer*'s family right after it
+    (``''``, ``'’``, ``""``, ``"”``, as written or JSON-escaped, :func:`_quote_of`), which
+    PowerShell reads as one quote written doubled, so the string closes there as PowerShell
+    reads it; or one the end of the text cuts before any of them or inside a ``\\"``
+    *closer* (a streamed piece cut there), which is read as any quoted value too."""
+    e = cs
+    while e - cs < LITERAL_MAX and (ch := rd.at(e)) and ch not in _DRIVE_STOPS:
+        e += 1
+    if e - cs < LITERAL_MAX and (
+        not rd.at(e) or (closer == '\\"' and rd.at(e) == "\\" and not rd.at(e + 1))
+    ):
+        return True
+    if not _closes(rd, e, closer):
+        return False
+    family = _SINGLE_CLOSERS if closer[-1] in _SINGLE_CLOSERS else _DOUBLE_CLOSERS
+    return not _quote_of(rd, e + len(closer), family, in_json=closer == '\\"')
+
+
+def _one_subexpression(rd: _Reader, cs: int, closer: str) -> bool:
+    """Whether the double-quoted drive value from *cs* is one flat subexpression
+    (``"$(Get-Secret -Name OpenAI -AsPlainText)"``), which names a command, not a value:
+    ``$(``, at most :data:`LITERAL_MAX` characters with none of :data:`_FLAT_STOPS`, then
+    ``)`` and *closer*, read as :func:`_plain_close` reads it; or one the end of the text
+    cuts inside it."""
+    if closer[-1] != '"' or rd.raw(cs) != "$" or rd.raw(cs + 1) != "(":
+        return False
+    e = cs + 2
+    while e - cs < LITERAL_MAX and (ch := rd.at(e)) and ch not in _FLAT_STOPS:
+        e += 1
+    if e - cs >= LITERAL_MAX or (rd.at(e) and rd.raw(e) != ")"):
+        return False
+    return not rd.at(e) or (rd.raw(e + 1) in ("", closer[0]) and _plain_close(rd, e + 1, closer))
+
+
+# How far past a JSON string's close a line is read to decide that it is a JSON record, so a
+# stream holds a drive value at most that far past it (:func:`_json_after`).
+_JSON_READ = 1024
+# How far before a drive value's opening quote its line may start to be read back from that
+# start (:func:`_unread_end`): less than a stream's 1,024-character look-behind
+# (``stream.CONTEXT``), which a stream reads the value with, so a stream never takes the start
+# of its window for the line's.
+_READ_BACK = 1023
+# What a JSON number, ``true``, ``false`` or ``null`` is written with (:func:`_json_scalar`).
+_JSON_SCALAR_CHARS = frozenset("0123456789+-.eEtrufalsn")
+_DIGITS = frozenset("0123456789")
+# Where :func:`_json_scan` is in a JSON line: at its start; after a ``,`` in a container
+# opened before the read (a key or a value next); a value next (after ``:`` or a ``,`` in an
+# array); after ``[``; a key next (after a ``,`` in an object); after ``{``; after a key; after
+# a value; after a string in a container opened before the read (a key if ``:`` follows, else
+# an item); and after the string a drive value sits in, its container unknown (a key if
+# ``:`` follows, else a value).
+_LINE, _ANY, _VALUE, _ITEM, _KEY, _MEMBER, _COLON, _AFTER, _STRING, _CLOSED = range(10)
+
+
+def _json_scalar(tok: str) -> bool:
+    """Whether *tok* is a JSON number, ``true``, ``false`` or ``null``."""
+    if tok in ("true", "false", "null"):
+        return True
+    n = len(tok)
+    i = j = 1 if tok.startswith("-") else 0
+    while j < n and tok[j] in _DIGITS:
+        j += 1
+    if j == i or (tok[i] == "0" and j - i > 1):
+        return False
+    if j < n and tok[j] == ".":
+        k = j = j + 1
+        while j < n and tok[j] in _DIGITS:
+            j += 1
+        if j == k:
+            return False
+    if j < n and tok[j] in "eE":
+        j += 2 if j + 1 < n and tok[j + 1] in "+-" else 1
+        k = j
+        while j < n and tok[j] in _DIGITS:
+            j += 1
+        if j == k:
+            return False
+    return j == n
+
+
+def _json_scan(text: str, i: int, m: int, state: int) -> tuple[list[int], int, bool]:
+    """From *i*, outside a JSON string and in *state*, read a line as JSON's grammar allows:
+    the quotes that open and close its strings, where the read stops (a line end, *m*, or the
+    first character the grammar does not allow there) and whether the line up to there is
+    JSON: a record, or a line of an indented one, whose containers may open before the read
+    (a ``?`` on the stack, an object or an array once a ``:`` or an item shows which) and
+    close after it. One forward pass."""
+    quotes: list[int] = []
+    stack = ["?"]
+    while i < m:
+        ch = text[i]
+        if ch in "\r\n":
+            return quotes, i, state != _COLON
+        if ch in " \t":
+            i += 1
+            continue
+        top = stack[-1]
+        if ch == '"':
+            if state not in (_LINE, _ANY, _VALUE, _ITEM, _KEY, _MEMBER):
+                break
+            quotes.append(i)
+            j = i + 1
+            while j < m and (c := text[j]) != '"' and c not in "\r\n":
+                j += 2 if c == "\\" and j + 1 < m and text[j + 1] not in "\r\n" else 1
+            if j >= m or text[j] != '"':
+                return quotes, min(j, m), False
+            quotes.append(j)
+            i = j + 1
+            if state in (_LINE, _ANY):
+                state = _STRING
+            else:
+                state = _COLON if state in (_KEY, _MEMBER) else _AFTER
+            continue
+        if ch in "{[":
+            if state not in (_LINE, _ANY, _VALUE, _ITEM):
+                break
+            if state in (_LINE, _ANY) and top == "?":
+                stack[-1] = "["
+            stack.append(ch)
+            state = _MEMBER if ch == "{" else _ITEM
+        elif ch in "}]":
+            opener = "{" if ch == "}" else "["
+            if state not in (_AFTER, _LINE, _CLOSED, _STRING, _MEMBER if ch == "}" else _ITEM):
+                break
+            if top not in ("?", opener) or (state == _STRING and ch == "}"):
+                break
+            stack.pop()
+            if not stack:
+                stack.append("?")
+            state = _AFTER
+        elif ch == ",":
+            if state not in (_AFTER, _STRING, _CLOSED):
+                break
+            if state == _STRING:
+                stack[-1] = top = "["
+            state = _KEY if top == "{" else _VALUE if top == "[" else _ANY
+        elif ch == ":":
+            if state not in (_COLON, _STRING, _CLOSED) or top == "[":
+                break
+            stack[-1] = "{"
+            state = _VALUE
+        elif ch in _JSON_SCALAR_CHARS:
+            if state not in (_LINE, _ANY, _VALUE, _ITEM):
+                break
+            e = i
+            while e < m and text[e] in _JSON_SCALAR_CHARS:
+                e += 1
+            if e >= m:
+                return quotes, m, False
+            if not _json_scalar(text[i:e]):
+                break
+            if state in (_LINE, _ANY) and top == "?":
+                stack[-1] = "["
+            i, state = e, _AFTER
+            continue
+        else:
+            break
+        i += 1
+    else:
+        return quotes, m, state != _COLON
+    return quotes, i, False
+
+
+def _json_line(rd: _Reader, j: int) -> tuple[int, list[int], int, bool]:
+    """For the line that holds *j*, as written: where it starts, where its JSON strings
+    open and close, how far it reads as JSON and whether it is JSON up to there
+    (:func:`_json_scan`). A line that does not open with ``{``, ``[`` or ``"`` after its
+    blanks (a record, or a member or item of an indented one) reads as none. Each line is
+    scanned once per text."""
+    text, n = rd.orig, rd.n
+    if rd.line_starts is None:
+        starts, nl, cr = [0], text.find("\n"), text.find("\r")
+        while nl >= 0 or cr >= 0:
+            if cr < 0 or 0 <= nl < cr:
+                starts.append(nl + 1)
+                nl = text.find("\n", nl + 1)
+            else:
+                starts.append(cr + 1)
+                cr = text.find("\r", cr + 1)
+        rd.line_starts = starts
+    s = rd.line_starts[bisect_right(rd.line_starts, j) - 1]
+    line = rd.json_lines.get(s)
+    if line is None:
+        i = s
+        while i < n and text[i] in _BLANKS:
+            i += 1
+        line = _json_scan(text, i, n, _LINE) if i < n and text[i] in '{["' else ([], i, False)
+        rd.json_lines[s] = line
+    return s, line[0], line[1], line[2]
+
+
+def _json_after(rd: _Reader, q: int, s: int | None) -> bool:
+    """Whether the ``"`` at *q* closes the JSON string of a JSON record a drive value sits in:
+    when its line is read back from its start *s*, that line is JSON to its end, or to the end
+    of the text (:func:`_json_line`); else the line after *q*, read as JSON from the close of a
+    string whose container is unknown (:func:`_json_scan`). A line that still reads as JSON
+    :data:`_JSON_READ` characters past *q*, the bound a stream holds to, is read as a JSON
+    record whatever follows; a streamed piece whose end cuts the read before that point is
+    not decided yet."""
+    if s is not None:
+        _, stop, ok = rd.json_lines[s]
+    else:
+        got = rd.json_after.get(q)
+        if got is None:
+            m = min(rd.n, q + 2 + _JSON_READ)
+            _, stop, ok = _json_scan(rd.orig, q + 1, m, _CLOSED)
+            rd.json_after[q] = got = stop, ok
+        stop, ok = got
+    if stop - q > _JSON_READ:
+        return True
+    if stop == rd.n and not rd.final:
+        raise _More
+    return ok
+
+
+def _drive_at(rd: _Reader, i: int, limit: int) -> bool:
+    """Whether another ``$env:`` assignment of a quoted value, whatever its name, starts at
+    *i*, with or without blanks around its ``=``, that is read as one
+    (:func:`_quoted_on_the_env_drive`; :func:`_unread_end`), and only when its blanks end by
+    *limit*, the furthest the mask that stops at it reaches, so a stream holding the text up
+    to there reads it as the whole text does."""
+    if rd.at(i) != "$" or ascii_lower("".join(rd.at(i + n) for n in range(1, 5))) != "env:":
+        return False
+    k = i + 5
+    while (ch := rd.at(k)) and ch in KEY_CHARS and k - i <= KEY_MAX + 5:
+        k += 1
+    j = rd.blanks(k, escaped_tab=True, until=limit) if k > i + 5 else None
+    if j is None or rd.at(j) != "=":
+        return False
+    j = rd.blanks(j + 1, escaped_tab=True, until=limit)
+    return j is not None and _quoted_on_the_env_drive(rd, i + 5, j)
+
+
+def _past_ignorable(rd: _Reader, i: int) -> int:
+    """Where the run of default-ignorable characters (``U+200B``) at *i* ends."""
+    while (ch := rd.raw(i)) and ord(ch) in DEFAULT_IGNORABLE:
+        i += 1
+    return i
+
+
+def _unread_end(rd: _Reader, ds: int, cs: int, opener: str) -> int:
+    """Where a drive value from *cs* that is no plain literal is masked to: the end of its
+    line, or, when the drive at *ds* sits in a JSON string of a JSON record, the end of that
+    string: the first quote after *cs* that JSON leaves unescaped, when the line is JSON
+    (:func:`_json_line`, :func:`_json_after`), whatever member or item follows that quote, a
+    string that is a member's name included. A line that starts more than
+    :data:`LITERAL_MAX` characters before *ds*, or :data:`_READ_BACK` before *cs*, is not read
+    back to its start, which a stream's window may not hold: there the mask ends at that quote
+    when the line after it reads as JSON from the close of a string. Text the end cuts inside
+    a string, or that is no JSON, keeps the end of the line. A value whose *opener* is a ``"`` as written, which
+    would close a JSON string, is never read as inside one. At most :data:`LITERAL_MAX`
+    characters on, never between a backslash and the character it escapes, and never past
+    the next ``$env:`` assignment of a quoted value, whatever its name (:func:`_drive_at`);
+    one with a listed name is read on its own, so the masks of a line of such assignments
+    never overlap. Default-ignorable characters (``U+200B``) that open the value are read
+    as part of it, so a value that opens with them is masked as one that does not."""
+    lead = _past_ignorable(rd, cs)
+    s, quotes, json_end, _ = _json_line(rd, ds)
+    back = ds - s <= LITERAL_MAX and cs - s <= _READ_BACK
+    if opener != '"' and (not back or (ds < json_end and bisect_right(quotes, ds) % 2)):
+        i = cs
+        while (ch := rd.raw(i)) not in ("", "\n", "\r"):
+            if ch == '"':
+                if _json_after(rd, i, s if back else None):
+                    return i
+                break
+            if i > lead and rd.at(i) == "$" and _drive_at(rd, i, cs + LITERAL_MAX):
+                return i
+            step = 2 if ch == "\\" and rd.raw(i + 1) not in ("\n", "\r") else 1
+            if i + step - cs > LITERAL_MAX:
+                return i
+            i += step
+    e = cs
+    while (ch := rd.raw(e)) not in ("", "\n", "\r"):
+        if e > lead and rd.at(e) == "$" and _drive_at(rd, e, cs + LITERAL_MAX):
+            break
+        step = 2 if ch == "\\" and rd.raw(e + 1) not in ("", "\n", "\r", "$") else 1
+        if e + step - cs > LITERAL_MAX:
+            break
+        e += step
+    return e
+
+
+def _drive_value(
+    rd: _Reader, ks: int, vs: int, gate: str, key: str, glued: bool
+) -> tuple[int, int, str] | None:
+    """The quoted value at *vs* set on the ``$env:`` drive. A plain literal, or one the end
+    of the text cuts (:func:`_plain_close`), and one flat subexpression
+    (:func:`_one_subexpression`) are read as any quoted value, and one
+    double-quoted whole scoped variable such as ``"$env:OTHER"``, which PowerShell expands,
+    is not read. For ``secret_literal`` any other value is masked from after its opening
+    quote to :func:`_unread_end`, or, *glued* to the ``=``, as far as it is read as any
+    quoted value if that is further: where PowerShell closes such a string is not parsed.
+    Its start goes in ``rd.past_literal``, so its tag says the text after it is masked too.
+    A value that is already a placeholder, after any default-ignorable characters, is read
+    as any quoted value.
+    A span shorter than :data:`LITERAL_MIN` that ends where its line or the next assignment
+    starts (an opening quote that ends its line), or an empty one, is read as any quoted
+    value."""
+    opener = '\\"' if rd.raw(vs) == "\\" else rd.raw(vs)
+    cs = vs + len(opener)
+    found = _value_after_sep(rd, vs, gate, key)
+    if _plain_close(rd, cs, opener) or _one_subexpression(rd, cs, opener):
+        if opener[-1] == '"' and _one_scoped_variable(rd, cs, opener):
+            return None
+        return found
+    lead = _past_ignorable(rd, cs)
+    if gate != "secret_literal" or any(rd.orig.startswith(tag, lead) for tag in PLAN_TAGS):
+        return found
+    end = _unread_end(rd, ks - 5, cs, opener)
+    if glued and found:
+        end = max(end, found[1])
+    if end == cs or (end - cs < LITERAL_MIN and rd.raw(end) != '"'):
+        return found
+    rd.past_literal.add(cs)
+    return cs, end, ""
 
 
 def _read_input(
@@ -582,6 +974,15 @@ def _read_input(
         flush = sep == "=" and sep_at == ke and k == j
         context = _LITERAL if flush else (_YAML if sep == ":" else _INI)
         return _value_after_sep(rd, k, gate, key, context)
+    # PowerShell's ``$env:`` drive with a quoted value, any run of blanks or none either side
+    # of ``=``.
+    if prev == ":":
+        j = rd.blanks(ke, escaped_tab=True, whole=True)
+        k = None
+        if j is not None and rd.at(j) == "=":
+            k = rd.blanks(j + 1, escaped_tab=True, whole=True)
+        if k is not None and _quoted_on_the_env_drive(rd, ks, k):
+            return _drive_value(rd, ks, k, gate, key, glued=j == ke and k == j + 1)
     # ``KEY=value`` glued after a blank, a shell separator, a comma, a colon or an opening
     # quote or bracket. Why quotes and brackets are read:
     # docs/decisions/*-redaction-masks-assignments-after-a-quote-or-bracket.md
@@ -590,9 +991,7 @@ def _read_input(
         and nxt == "="
         and rd.at(ke + 1) != "="
         and not (
-            prev == ":"
-            and (rd.at(ke + 1) in _AFTER_COLON_UNREAD or _ends_a_group_opener(text, ks))
-            and not _quoted_on_the_env_drive(rd, ks, ke)
+            prev == ":" and (rd.at(ke + 1) in _AFTER_COLON_UNREAD or _ends_a_group_opener(text, ks))
         )
         and not _closes_its_string(text, ks, ke, prev)
     ):
@@ -714,7 +1113,10 @@ def _scan(
                     found = None
                 if found is not None:
                     vs, ve, tail = found
-                    hit = Hit(vs, ve, row.id, row.tier, "known_key", "known_key", tail=tail)
+                    tag = TEXT_AFTER_TAG if vs in rd.past_literal else ""
+                    hit = Hit(
+                        vs, ve, row.id, row.tier, "known_key", "known_key", tail=tail, tag=tag
+                    )
                     hits.append((ks, hit))
             i = low.find(sp, i + 1)
     return hits, opens, cjk_before
