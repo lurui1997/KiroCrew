@@ -9,7 +9,9 @@ const realOs = require("node:os");
 const realPath = require("node:path");
 const realChildProcess = require("node:child_process");
 const MODULE_PATH = require.resolve("../linux-desktop-integration");
-const { integrateLinuxDesktop, startLinuxDesktopIntegration } = require("../linux-desktop-integration");
+const {
+  integrateLinuxDesktop, rewriteExec, startLinuxDesktopIntegration,
+} = require("../linux-desktop-integration");
 const {
   LINUX_FILESYSTEM_ONLY,
   BUNDLED_DESKTOP,
@@ -24,6 +26,21 @@ const {
   managedLauncherSnapshot,
   assertPublishDeferred,
 } = require("./linux-desktop-integration-test-helpers");
+
+test("the FUSERMOUNT_PROG Exec line starts the AppImage, with or without = in its path", LINUX_FILESYSTEM_ONLY, (t) => {
+  const root = realFs.mkdtempSync(realPath.join(realOs.tmpdir(), "kirocrew-ldi-exec-"));
+  t.after(() => realFs.rmSync(root, { recursive: true, force: true }));
+  for (const name of ["plain dir", "a=b $x"]) {
+    const appImage = realPath.join(root, name, "K.AppImage");
+    realFs.mkdirSync(realPath.dirname(appImage));
+    realFs.writeFileSync(appImage, '#!/bin/sh\necho "$FUSERMOUNT_PROG|$*"\n', { mode: 0o755 });
+    const execLine = rewriteExec("AppRun %U", appImage, "", "/opt/f m/fusermount3");
+    // Undo the value-string layer; sh reads the remaining double quotes as a launcher does.
+    const command = execLine.replace(/\\\\/g, "\\").replace("%U", "kirocrew://chat");
+    const done = realChildProcess.spawnSync("sh", ["-c", command], { encoding: "utf8" });
+    assert.equal(done.stdout, "/opt/f m/fusermount3|kirocrew://chat\n", done.stderr);
+  }
+});
 
 test("real filesystem keeps managed metadata stable and detects chmod", LINUX_FILESYSTEM_ONLY, (t) => {
   const root = realFs.mkdtempSync(realPath.join(realOs.tmpdir(), "kirocrew-ldi-"));

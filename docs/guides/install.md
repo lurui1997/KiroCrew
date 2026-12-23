@@ -670,6 +670,10 @@ another filesystem that rejects leases, Kiro Crew leaves managed files
 untouched and defers repair. Keep the AppImage at its prior path or use a desktop
 package on that host.
 
+On a host that has `fusermount3` but no `fusermount`, start the AppImage once
+with `FUSERMOUNT_PROG=/usr/bin/fusermount3` set. The launcher it writes keeps
+that setting, so menu launches and `kirocrew://` links work too.
+
 A launcher or icon that existed before this feature, or whose contents or
 metadata you changed, remains user-owned and is not replaced. Deleting a managed
 launcher causes the next AppImage launch to restore it. To keep launching the

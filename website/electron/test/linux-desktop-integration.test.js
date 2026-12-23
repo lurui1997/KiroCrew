@@ -220,6 +220,44 @@ test("integrateLinuxDesktop preserves the runtime's active extract-and-run mode"
   assert.doesNotMatch(launcher, /--no-sandbox/);
 });
 
+test("rewriteExec sets FUSERMOUNT_PROG through env and keeps the bundled arguments", () => {
+  assert.equal(
+    rewriteExec("AppRun --custom-flag --no-sandbox %U", "/opt/a b/K.AppImage", "", "/opt/50%/fusermount3"),
+    'env "FUSERMOUNT_PROG=/opt/50%%/fusermount3" "/opt/a b/K.AppImage" --custom-flag %U'
+  );
+  // `env` would read this AppImage path as another assignment.
+  assert.equal(
+    rewriteExec("AppRun %U", "/opt/a=b/K.AppImage", "", "/usr/bin/fusermount3"),
+    String.raw`env "FUSERMOUNT_PROG=/usr/bin/fusermount3" sh -c "exec \\"\\$0\\" \\"\\$@\\"" "/opt/a=b/K.AppImage" %U`
+  );
+});
+
+test("integrateLinuxDesktop carries a usable FUSERMOUNT_PROG into the launcher", () => {
+  const prog = "/usr/bin/fusermount3";
+  const execFor = (value, appDir = APPDIR) => {
+    const fs = makeFakeFs(bundleWithIcons(["16x16"], {
+      [prog]: "bin", "/usr/bin/a\nb": "bin", "bin/fusermount3": "bin",
+    }, appDir));
+    const env = { APPIMAGE: "/opt/K.AppImage", APPDIR: appDir, HOME };
+    if (value !== undefined) env.FUSERMOUNT_PROG = value;
+    assert.equal(integrateLinuxDesktop(baseDeps(fs, { env })).installed, true);
+    const launcher = fs._files.get(
+      `${HOME}/.local/share/applications/kirocrew-desktop-appimage.desktop`
+    );
+    assert.match(launcher, /^TryExec=\/opt\/K\.AppImage$/m);
+    return parseDesktopEntry(launcher).Exec;
+  };
+
+  assert.equal(execFor(prog), `env "FUSERMOUNT_PROG=${prog}" "/opt/K.AppImage" %U`);
+  assert.equal(
+    execFor(prog, "/tmp/appimage_extracted_0123456789abcdef0123456789abcdef"),
+    `env "FUSERMOUNT_PROG=${prog}" "/opt/K.AppImage" --appimage-extract-and-run %U`
+  );
+  for (const unusable of [undefined, "", "bin/fusermount3", "/missing/fusermount3", "/usr/bin/a\nb"]) {
+    assert.equal(execFor(unusable), '"/opt/K.AppImage" %U', JSON.stringify(unusable));
+  }
+});
+
 test("appImageLauncherName gives stable and nightly ids distinct from the package entry", () => {
   assert.equal(appImageLauncherName("kirocrew-desktop"), "kirocrew-desktop-appimage.desktop");
   assert.equal(
