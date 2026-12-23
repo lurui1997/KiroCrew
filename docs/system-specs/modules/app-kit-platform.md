@@ -3062,9 +3062,20 @@ declares into one of three buckets, and the bucket alone decides what happens:
 
 | Bucket | Condition | On uninstall |
 |---|---|---|
-| `removable` | in the ledger, this app is its only recorded owner | cleaned, unless the request names it in `keep_specific` |
-| `shared` | in the ledger with other owners | kept; this app drops out of `installedBy` |
+| `removable` | in the ledger, this app is its only recorded owner, and no other installed app's manifest declares it | cleaned, unless the request names it in `keep_specific` |
+| `shared` | in the ledger with other owners, or another installed app's manifest declares it | kept; this app drops out of `installedBy` |
 | `userInstalled` | absent from the ledger | never touched; the user installed it |
+
+Install (and every enable) reads `list_mcp` or `list_skills` first; the install op
+runs either way. A row's id is its first `server_id`, `package` or `name` (skills:
+`package`), case folded and surrounding spaces trimmed; a listing that raises, is not
+a list or has a row without a usable id counts as present. An absent dependency is
+recorded once its install op answers ok; a present one joins a row an app owns, else
+nothing is recorded. Uninstall reads the other installed apps' manifests first: one
+they declare (ids folded alike) is `shared` and left behind (an app that found it
+present, or whose install is in flight), and when the apps folder or listing cannot
+be read every owned dependency is `shared`. Cleanup hands the manager the id as
+install did, scope included (`capability/mcp/acme/tools` uninstalls `acme/tools`).
 
 Classify-and-update is ONE operation under a single exclusive ledger lock. Doing
 it as a read, then a decision, then a write would let two apps sharing a

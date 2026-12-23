@@ -15,6 +15,7 @@ from __future__ import annotations
 
 import json
 import logging
+import os
 import time
 from contextlib import contextmanager
 from dataclasses import dataclass, field
@@ -319,7 +320,34 @@ def classify_for_uninstall(
     which holds an exclusive lock across classify + ledger update.
     """
     ledger = _read_ledger()
-    return _classify_deps(app_name, declared_deps, ledger)
+    return _classify_deps(app_name, declared_deps, ledger, _declared_by_other_apps(app_name))
+
+
+def _folded_key(dep_key: str) -> str:
+    """*dep_key* with its id case-folded and trimmed, as install compares listed ids."""
+    parts = dep_key.split("/", 2)
+    return "/".join([*parts[:2], parts[2].strip().casefold()]) if len(parts) == 3 else dep_key
+
+
+def _declared_by_other_apps(app_name: str) -> dict[str, list[str]] | None:
+    """Folded ledger key -> the other installed apps whose manifest declares it (``None``:
+    they cannot be listed). An app that found a dependency present holds no row."""
+    from kiro_crew.apps.manager import apps_dir, list_apps  # noqa: PLC0415 - cycle
+
+    try:
+        if os.path.lexists(root := apps_dir()):
+            os.scandir(root).close()  # the listing reads an unreadable folder as empty
+        apps = list_apps(grant_rows=False)
+    except Exception as exc:  # noqa: BLE001 - unlisted apps must keep every dependency
+        logger.warning("Cannot list installed apps, %s removes no dependency: %s", app_name, exc)
+        return None
+    declared: dict[str, list[str]] = {}
+    for app in apps:
+        if app.get("name") != app_name:
+            deps_data = (app.get("manifest") or {}).get("dependencies") or {}
+            for key in declared_capability_keys(deps_data):
+                declared.setdefault(_folded_key(key), []).append(str(app.get("name")))
+    return declared
 
 
 def classify_and_clean_for_uninstall(
@@ -337,7 +365,9 @@ def classify_and_clean_for_uninstall(
       EXCEPT uncleanable types (see :data:`CAPABILITY_UNCLEANABLE_TYPES`), which
       only lose this app's ownership — dropping the row for a dependency no
       cleanup op can remove would orphan the installed package untraceably.
-    - Shared deps have the current app removed from ``installedBy``.
+    - Shared deps have the current app removed from ``installedBy``. A dep another
+      installed app's manifest declares is shared even without a ledger row for that
+      app, and when the other apps cannot be listed every owned dep is shared.
     - User-installed deps are untouched.
 
     Returns the same classification dict as :func:`classify_for_uninstall`. A
@@ -345,6 +375,7 @@ def classify_and_clean_for_uninstall(
     user-installed, so nothing is removed.
     """
     keep = set(keep_specific or [])
+    elsewhere = _declared_by_other_apps(app_name)
     with _locked_ledger():
         try:
             ledger = _read_ledger_unlocked(strict=True)
@@ -352,8 +383,8 @@ def classify_and_clean_for_uninstall(
             logger.warning(
                 "Dependency ledger unreadable, %s removes no dependency: %s", app_name, exc
             )
-            return _classify_deps(app_name, declared_deps, {})
-        result = _classify_deps(app_name, declared_deps, ledger)
+            return _classify_deps(app_name, declared_deps, {}, {})
+        result = _classify_deps(app_name, declared_deps, ledger, elsewhere)
 
         # Update ledger for removable deps
         for dep in result["removable"]:
@@ -386,7 +417,8 @@ def classify_and_clean_for_uninstall(
                 installed_by = entry.get("installedBy", [])
                 if app_name in installed_by:
                     installed_by.remove(app_name)
-                if not installed_by:
+                # An UNCLEANABLE row keeps its record ownerless, as removable ones do.
+                if not installed_by and not _is_uncleanable(str(dep.get("type", ""))):
                     del ledger[dep_key]
                 else:
                     entry["installedBy"] = installed_by
@@ -399,8 +431,13 @@ def _classify_deps(
     app_name: str,
     declared_deps: list[str],
     ledger: dict[str, Any],
+    elsewhere: dict[str, list[str]] | None,
 ) -> dict[str, list[dict[str, Any]]]:
-    """Pure classification logic (no I/O, no locking)."""
+    """Pure classification logic (no I/O, no locking).
+
+    *elsewhere* maps a key to the other apps whose manifest declares it; ``None``
+    (they could not be listed) shares every dep this app owns.
+    """
     removable: list[dict[str, Any]] = []
     shared: list[dict[str, Any]] = []
     user_installed: list[dict[str, Any]] = []
@@ -423,6 +460,8 @@ def _classify_deps(
             })
             continue
         others = [a for a in entry.installedBy if a != app_name]
+        declared = ["other apps"] if elsewhere is None else elsewhere.get(_folded_key(dep_key), [])
+        others += [a for a in declared if a not in others]
         if others:
             shared.append({
                 "id": dep_key,

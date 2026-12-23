@@ -24,6 +24,7 @@ from kiro_crew.apps.dependency_ledger import (
     CAPABILITY_UNCLEANABLE_TYPES,
     capability_dep_key,
     capability_dep_type,
+    get_entry,
     record_install,
     record_uninstall,
 )
@@ -137,6 +138,45 @@ async def _capability_uninstall(mgr: Any, dep_type: str, dep_id: str) -> tuple[b
     return (bool(res.ok), str(res.message or ""))
 
 
+#: Row fields a manager's ``list_mcp`` / ``list_skills`` carries the id in, by
+#: precedence, from the keys ``platform/interfaces.py`` documents for each
+#: listing: a row's first one present is its id. A skill row is matched by its
+#: ``package``, the name ``install_skill`` takes, never by a skill's own name.
+_LISTED_ID_FIELDS = {
+    "mcp": ("server_id", "package", "name"),
+    "skills": ("package",),
+}
+
+
+def _normalized_id(value: Any) -> str:
+    return str(value).strip().casefold()
+
+
+async def _listed_ids(mgr: Any, dep_type: str) -> set[str] | None:
+    """Normalized ids the manager lists as installed, or ``None`` when unreadable.
+
+    Case and spaces are folded: a differently spelled id counts as present (the
+    safe failure). A row whose first id field is missing or unusable: unreadable.
+    """
+    try:
+        rows = await (mgr.list_mcp() if dep_type == "mcp" else mgr.list_skills())
+    except Exception as exc:
+        logger.warning("Cannot list installed %s: %s", dep_type, exc)
+        return None
+    if not isinstance(rows, list):
+        logger.warning("Cannot list installed %s: listing is not a list", dep_type)
+        return None
+    ids: set[str] = set()
+    for row in rows:
+        fields = _LISTED_ID_FIELDS[dep_type] if isinstance(row, dict) else ()
+        value = next((row[key] for key in fields if key in row), None)
+        if not isinstance(value, str) or not value.strip():
+            logger.warning("Cannot list installed %s: a listed row has no id", dep_type)
+            return None
+        ids.add(_normalized_id(value))
+    return ids
+
+
 async def resolve_dependencies(
     app_name: str,
     deps: Dependencies,
@@ -197,6 +237,12 @@ async def resolve_dependencies(
                 )
                 continue
 
+            # Read presence BEFORE installing (afterwards it is always present),
+            # per dependency, so one installed earlier in this loop reads present.
+            # An unreadable listing (None) counts as present: no ownership.
+            ids = await _listed_ids(mgr, dep_type)
+            present = ids is None or _normalized_id(dep_id) in ids
+
             # Gateway manages — install through the edition's capability manager
             try:
                 ok, message = await _capability_install(mgr, dep_type, dep_id)
@@ -204,8 +250,17 @@ async def resolve_dependencies(
                 result.failed.append(dep_key)
                 logger.warning("Exception installing %s: %s", dep_key, exc)
                 continue
-            if ok:
-                # The ledger write takes a blocking file lock: keep it off the loop.
+            # Present: join an app's row, as before; with none, record nothing (the
+            # app's manifest keeps it from another app's uninstall). Ledger calls
+            # take a blocking file lock: keep them off the loop.
+            entry = await asyncio.to_thread(get_entry, dep_key) if ok and present else None
+            if ok and present and not (entry and entry.installedBy):
+                result.skipped.append(dep_key)
+                logger.info(
+                    "Dependency %s for app %s was already present; not recorded",
+                    dep_key, app_name,
+                )
+            elif ok:
                 if await asyncio.to_thread(
                     record_install, dep_key, app_name, capability_dep_type(dep_type)
                 ):
@@ -293,8 +348,10 @@ async def clean_dependencies(
             logger.info("Cannot uninstall %s: %s", dep_id, _CAPABILITY_UNAVAILABLE)
             continue
 
-        # dep_id is the full ledger key ("capability/mcp/name") — take the id.
-        pkg_name = dep_id.split("/")[-1] if "/" in dep_id else dep_id
+        # dep_id is the full ledger key ("capability/mcp/<id>"): drop only the
+        # prefix and type, so a scoped id ("acme/tools") reaches the manager whole.
+        parts = dep_id.split("/", 2)
+        pkg_name = parts[2] if len(parts) == 3 else dep_id
         try:
             ok, message = await _capability_uninstall(mgr, base_type, pkg_name)
         except Exception as exc:

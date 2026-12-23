@@ -1,6 +1,7 @@
 """Tests for kiro_crew.apps.dependencies — dependency resolution."""
 from __future__ import annotations
 
+import asyncio
 import sys
 import threading
 
@@ -119,10 +120,14 @@ class _FakeManager:
     and the Protocol is not ``runtime_checkable`` so nothing else would notice.
     """
 
-    def __init__(self, *, available: bool = True, ok: bool = True) -> None:
+    def __init__(
+        self, *, available: bool = True, ok: bool = True, mcp=(), skills=()
+    ) -> None:
         self._available = available
         self._ok = ok
         self.calls: list[tuple[str, str]] = []
+        self.mcp: set[str] = set(mcp)
+        self.skills: set[str] = set(skills)
 
     def _result(self) -> CapabilityResult:
         return CapabilityResult(ok=self._ok, message="" if self._ok else "boom")
@@ -130,33 +135,40 @@ class _FakeManager:
     def available(self) -> bool:
         return self._available
 
-    # -- read ops (unused by the resolver, present for Protocol fidelity) --
     async def list_mcp(self) -> list[dict]:
-        return []
+        return [{"name": s, "server_id": s} for s in sorted(self.mcp)]
 
     async def registry(self) -> list[dict]:
         return []
 
     async def list_skills(self) -> list[dict]:
-        return []
+        return [{"name": s, "package": s} for s in sorted(self.skills)]
 
     async def list_agents(self) -> list[dict]:
         return []
 
     async def install_mcp(self, server_id: str):
         self.calls.append(("install_mcp", server_id))
+        if self._ok:
+            self.mcp.add(server_id)
         return self._result()
 
     async def install_skill(self, package: str):
         self.calls.append(("install_skill", package))
+        if self._ok:
+            self.skills.add(package)
         return self._result()
 
     async def uninstall_mcp(self, server_id: str):
         self.calls.append(("uninstall_mcp", server_id))
+        if self._ok:
+            self.mcp.discard(server_id)
         return self._result()
 
     async def uninstall_skill(self, package: str):
         self.calls.append(("uninstall_skill", package))
+        if self._ok:
+            self.skills.discard(package)
         return self._result()
 
 
@@ -204,6 +216,7 @@ class TestCapabilitySeamResolution:
             return real_read_text(self, *args, **kwargs)
 
         monkeypatch.setattr(Path, "read_text", read_text)
+        mgr.mcp.clear()  # absent again, so app-b's resolve takes the install path
         result = await resolve_dependencies("app-b", deps)
 
         assert mgr.calls == [("install_mcp", "some-mcp"), ("install_mcp", "some-mcp")]
@@ -469,3 +482,248 @@ class TestLedgerTypeRecorded:
         skill_entry = get_entry("capability/skills/s")
         assert mcp_entry is not None and mcp_entry.type == "capability.mcp"
         assert skill_entry is not None and skill_entry.type == "capability.skills"
+
+
+async def _install_then_uninstall(app: str, deps: Dependencies) -> list[str]:
+    """Run resolve, then the uninstall's classify-and-clean, as ``_run_uninstall`` does."""
+    from kiro_crew.apps.dependency_ledger import (
+        classify_and_clean_for_uninstall,
+        declared_capability_keys,
+    )
+
+    await resolve_dependencies(app, deps)
+    declared = declared_capability_keys(deps.to_dict())
+    classified = await asyncio.to_thread(classify_and_clean_for_uninstall, app, declared)
+    return await clean_dependencies(app, classified["removable"])
+
+
+async def _never_removed_by(app: str, dep_key: str) -> bool:
+    """The app's uninstall preview never lists *dep_key* as removable."""
+    from kiro_crew.apps.dependency_ledger import classify_for_uninstall
+
+    classified = await asyncio.to_thread(classify_for_uninstall, app, [dep_key])
+    return dep_key not in [d["id"] for d in classified["removable"]]
+
+
+def _installed_apps(monkeypatch, **apps: Dependencies) -> None:
+    """The installed apps' manifests, as ``list_apps`` reads them at uninstall."""
+    rows = [{"name": n, "manifest": {"dependencies": d.to_dict()}} for n, d in apps.items()]
+    monkeypatch.setattr("kiro_crew.apps.manager.list_apps", lambda **_: rows)
+
+
+def _break_apps_folder() -> None:  # the path exists but is no readable folder
+    from kiro_crew.apps.manager import apps_dir
+
+    apps_dir().parent.mkdir(parents=True, exist_ok=True)
+    apps_dir().write_text("not a folder", encoding="utf-8")
+
+
+def test_unlisted_apps_keep_an_uncleanable_row_ownerless():
+    from kiro_crew.apps import dependency_ledger as ledger
+
+    _break_apps_folder()
+    ledger.record_install("capability/agents/helper", "app-a", "capability.agents")
+    ledger.classify_and_clean_for_uninstall("app-a", ["capability/agents/helper"])
+    assert ledger.get_entry("capability/agents/helper").installedBy == []
+
+
+@pytest.mark.asyncio
+class TestUninstallRemovesWhatTheAppInstalled:
+    """An uninstall hands the manager the id install received, scope included."""
+
+    @pytest.mark.parametrize("dep_id", ["acme/tools", "@acme/tools"])
+    async def test_scoped_mcp_id_is_uninstalled_whole(self, fake_manager, dep_id):
+        mgr = fake_manager(mcp=("tools",))
+        deps = Dependencies(capabilities=CapabilityDependencies(mcp=[dep_id]))
+        cleaned = await _install_then_uninstall("demo-app", deps)
+        assert cleaned == [f"capability/mcp/{dep_id}"]
+        assert mgr.calls[-1] == ("uninstall_mcp", dep_id)
+        assert mgr.mcp == {"tools"}
+
+    async def test_scoped_skill_id_is_uninstalled_whole(self, fake_manager):
+        mgr = fake_manager(skills=("pack",))
+        deps = Dependencies(capabilities=CapabilityDependencies(skills=["acme/pack"]))
+        await _install_then_uninstall("demo-app", deps)
+        assert mgr.calls[-1] == ("uninstall_skill", "acme/pack")
+        assert mgr.skills == {"pack"}
+
+
+@pytest.mark.asyncio
+class TestInstallLeavesWhatThePersonHad:
+    """A server or skill present before the app's install is never the app's."""
+
+    @pytest.mark.parametrize(("dep_type", "dep_id"), [("mcp", "user-srv"), ("skills", "UserSkill")])
+    async def test_present_dep_is_kept_on_uninstall(self, fake_manager, dep_type, dep_id):
+        mgr = fake_manager(**{dep_type: (dep_id,)})
+        deps = Dependencies(capabilities=CapabilityDependencies(**{dep_type: [dep_id]}))
+        assert await _install_then_uninstall("demo-app", deps) == []
+        assert getattr(mgr, dep_type) == {dep_id}
+
+    async def test_present_dep_differing_in_case_or_spacing_is_kept(self, fake_manager):
+        mgr = fake_manager(mcp=(" User-Srv ",))
+        deps = Dependencies(capabilities=CapabilityDependencies(mcp=["user-srv"]))
+        cleaned = await _install_then_uninstall("demo-app", deps)
+        assert cleaned == []
+        assert " User-Srv " in mgr.mcp
+
+    @pytest.mark.parametrize(
+        ("dep_type", "row"),
+        [
+            ("mcp", {"id": "srv", "title": "srv"}),
+            ("mcp", {"server_id": " "}),
+            ("mcp", {"server_id": None, "name": "srv"}),
+            ("mcp", {"server_id": [], "name": "srv"}),
+            ("skills", {"name": "srv", "key": "x/srv"}),
+        ],
+    )
+    async def test_row_without_a_documented_id_field_takes_no_ownership(
+        self, fake_manager, dep_type, row
+    ):
+        mgr = fake_manager()
+
+        async def _listing():
+            return [row]
+
+        setattr(mgr, "list_mcp" if dep_type == "mcp" else "list_skills", _listing)
+        deps = Dependencies(capabilities=CapabilityDependencies(**{dep_type: ["srv"]}))
+        result = await resolve_dependencies("demo-app", deps)
+        assert result.skipped == [f"capability/{dep_type}/srv"]
+        assert await _never_removed_by("demo-app", f"capability/{dep_type}/srv")
+
+    async def test_concurrent_installs_leave_the_dependency_behind(
+        self, fake_manager, monkeypatch
+    ):
+        """B lists the server after A's install landed but before A's row is written."""
+        from kiro_crew.apps.dependency_ledger import classify_and_clean_for_uninstall
+        from kiro_crew.testing.wait import async_wait_until
+
+        mgr = fake_manager()
+        landed, release = asyncio.Event(), asyncio.Event()
+        real_install = mgr.install_mcp
+
+        async def _install_mcp(server_id: str):
+            res = await real_install(server_id)
+            if not landed.is_set():
+                landed.set()
+                await async_wait_until(release.is_set)
+            return res
+
+        mgr.install_mcp = _install_mcp
+        deps = Dependencies(capabilities=CapabilityDependencies(mcp=["srv"]))
+        _installed_apps(monkeypatch, **{"app-a": deps, "app-b": deps})
+        first = asyncio.create_task(resolve_dependencies("app-a", deps))
+        try:
+            await async_wait_until(landed.is_set)
+            second = await resolve_dependencies("app-b", deps)
+        finally:
+            release.set()
+        assert (await first).installed == ["capability/mcp/srv"]
+        assert second.skipped == ["capability/mcp/srv"]
+        for app in ("app-a", "app-b"):
+            assert await _never_removed_by(app, "capability/mcp/srv")
+            classified = await asyncio.to_thread(
+                classify_and_clean_for_uninstall, app, ["capability/mcp/srv"]
+            )
+            assert await clean_dependencies(app, classified["removable"]) == []
+        assert ("uninstall_mcp", "srv") not in mgr.calls
+        assert mgr.mcp == {"srv"}
+
+    async def test_another_apps_declaration_in_other_case_keeps_it(self, fake_manager, monkeypatch):
+        mgr = fake_manager()
+        deps = Dependencies(capabilities=CapabilityDependencies(mcp=["Tools"]))
+        other = Dependencies(capabilities=CapabilityDependencies(mcp=["tools"]))
+        _installed_apps(monkeypatch, **{"app-a": deps, "app-b": other})
+        assert await _install_then_uninstall("app-a", deps) == []
+        assert mgr.mcp == {"Tools"}
+
+    async def test_unlisted_apps_keep_every_dependency(self, fake_manager):
+        mgr = fake_manager()
+        _break_apps_folder()
+        deps = Dependencies(capabilities=CapabilityDependencies(mcp=["srv"]))
+        assert await _install_then_uninstall("demo-app", deps) == []
+        assert mgr.mcp == {"srv"}
+
+    async def test_display_name_beside_the_id_is_not_presence(self, fake_manager):
+        mgr = fake_manager()
+
+        async def _list_mcp():
+            return [{"server_id": "a", "name": "server-a"}]
+
+        mgr.list_mcp = _list_mcp
+        deps = Dependencies(capabilities=CapabilityDependencies(mcp=["server-a"]))
+        result = await resolve_dependencies("demo-app", deps)
+        assert mgr.calls == [("install_mcp", "server-a")]
+        assert result.installed == ["capability/mcp/server-a"]
+
+    async def test_duplicate_declaration_keeps_the_first_installs_owner(self, fake_manager):
+        from kiro_crew.apps.dependency_ledger import get_entry
+
+        mgr = fake_manager()
+        deps = Dependencies(capabilities=CapabilityDependencies(mcp=["srv", "srv"]))
+        result = await resolve_dependencies("demo-app", deps)
+        assert mgr.calls == [("install_mcp", "srv"), ("install_mcp", "srv")]
+        assert result.installed == ["capability/mcp/srv", "capability/mcp/srv"]
+        assert (await asyncio.to_thread(get_entry, "capability/mcp/srv")).installedBy == ["demo-app"]
+
+    async def test_unreadable_listing_still_joins_another_apps_row(self, fake_manager):
+        from kiro_crew.apps.dependency_ledger import get_entry
+
+        mgr = fake_manager()
+        deps = Dependencies(capabilities=CapabilityDependencies(mcp=["srv"]))
+        await resolve_dependencies("app-a", deps)
+
+        async def _list_mcp():
+            raise RuntimeError("listing exploded")
+
+        mgr.list_mcp = _list_mcp
+        result = await resolve_dependencies("app-b", deps)
+        assert result.installed == ["capability/mcp/srv"]
+        entry = await asyncio.to_thread(get_entry, "capability/mcp/srv")
+        assert entry.installedBy == ["app-a", "app-b"]
+
+    @pytest.mark.parametrize("failure", ["raises", "not-a-list"])
+    async def test_unreadable_listing_takes_no_ownership(self, fake_manager, failure):
+        mgr = fake_manager()
+
+        async def _list_mcp():
+            if failure == "raises":
+                raise RuntimeError("listing exploded")
+            return {"error": "unavailable"}
+
+        mgr.list_mcp = _list_mcp
+        deps = Dependencies(capabilities=CapabilityDependencies(mcp=["srv"]))
+        result = await resolve_dependencies("demo-app", deps)
+        assert ("install_mcp", "srv") in mgr.calls
+        assert result.skipped == ["capability/mcp/srv"]
+        assert await _never_removed_by("demo-app", "capability/mcp/srv")
+
+    async def test_reenable_keeps_the_apps_own_dependency(self, fake_manager):
+        from kiro_crew.apps.dependency_ledger import get_entry
+
+        fake_manager()
+        deps = Dependencies(capabilities=CapabilityDependencies(mcp=["srv"]))
+        await resolve_dependencies("demo-app", deps)
+        again = await resolve_dependencies("demo-app", deps)
+        assert again.installed == ["capability/mcp/srv"]
+        assert (await asyncio.to_thread(get_entry, "capability/mcp/srv")).installedBy == ["demo-app"]
+
+    async def test_two_apps_share_one_dependency(self, fake_manager):
+        from kiro_crew.apps.dependency_ledger import get_entry
+
+        mgr = fake_manager()
+        deps = Dependencies(capabilities=CapabilityDependencies(skills=["Pack"]))
+        await resolve_dependencies("app-a", deps)
+        await resolve_dependencies("app-b", deps)
+        assert (await asyncio.to_thread(get_entry, "capability/skills/Pack")).installedBy == ["app-a", "app-b"]
+        from kiro_crew.apps.dependency_ledger import classify_and_clean_for_uninstall
+
+        first = await asyncio.to_thread(
+            classify_and_clean_for_uninstall, "app-a", ["capability/skills/Pack"]
+        )
+        assert await clean_dependencies("app-a", first["removable"]) == []
+        assert mgr.skills == {"Pack"}
+        second = await asyncio.to_thread(
+            classify_and_clean_for_uninstall, "app-b", ["capability/skills/Pack"]
+        )
+        assert await clean_dependencies("app-b", second["removable"]) == ["capability/skills/Pack"]
+        assert mgr.skills == set()
