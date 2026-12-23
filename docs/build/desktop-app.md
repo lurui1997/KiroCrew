@@ -1857,6 +1857,17 @@ this snapshot.
   stops the gateway first owns the stop, so the other adds no second
   `/api/shutdown`. Pinned by
   `website/electron/test/session-end-gateway-stop.test.js`.
+- On macOS and Linux a SIGTERM or SIGHUP quits the app as the Quit menu item does,
+  but with no user stop, so YOLO and chat Trust are kept: a Linux logout, systemd,
+  a scripted `kill` and a restart handoff stopping its unconfirmed successor are
+  not the user's choice.
+  [`signal-quit.js`](../../website/electron/signal-quit.js) takes each signal once,
+  after the app is ready, because Electron installs its own handlers during
+  startup. SIGINT (Ctrl+C) stays a user stop. A Quit the user makes later, also
+  while an update holds the signal's quit, is a user stop; the update's own replay
+  of the held quit is not. When a page with an unsaved edit refuses to close, the
+  quit is cancelled and the signals are taken again.
+  Pinned by `website/electron/test/signal-quit.test.js`.
 - The liveness monitor's wedge kill (`killGatewayProcessTree` in
   `runtime/gateway/shutdown.js`) runs `taskkill /T /F` on Windows on the
   gateway child this app spawned without reading its command line first: the
