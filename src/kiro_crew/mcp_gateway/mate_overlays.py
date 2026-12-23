@@ -580,6 +580,33 @@ def _servers(value: Any) -> dict[str, Any]:
     return value if isinstance(value, dict) else {}
 
 
+def _own_overlay(overlay_dir: Path, name: str) -> dict[str, Any] | None:
+    """The overlay the last pass wrote for Bot file *name*, or ``None``. Blocking."""
+    if not _is_file_id(name):
+        return None
+    from kiro_crew.mate_config import mate_config_path
+
+    mates = mate_overlay_dir(overlay_dir)
+    if mate_dir_refused(mates):
+        return None
+    # Named like the Bot's own file, as the pass writes it (:func:`_write_each`).
+    overlay = _read_mate_overlay(mates / f"{mate_config_path(name).stem}.json")
+    if overlay is not None and overlay.get("name") != mate_identity(name):
+        logger.warning("crewmate overlay for %r carries another identity; no stubs", name)
+        return None
+    return overlay
+
+
+def stubbed_servers(overlay_dir: Path, name: str) -> set[str]:
+    """The servers Bot file *name*'s overlay holds a stub for now, whatever the file says.
+
+    A worker takes such a stub in place of the file's entry (:func:`worker_overlay_spec`),
+    so one left behind keeps the old target in use. Blocking.
+    """
+    overlay = _own_overlay(overlay_dir, name) or {}
+    return {s for s, e in _servers(overlay.get("mcpServers")).items() if _is_stub(e)}
+
+
 def worker_overlay_spec(overlay_dir: Path, session_key: str | None) -> dict[str, Any] | None:
     """The overlay worker session *session_key* injects stubs from, or ``None``.
 
@@ -632,23 +659,21 @@ def worker_overlay_spec(overlay_dir: Path, session_key: str | None) -> dict[str,
                 shaped = _governed_stub(entry, governed.get(server))
                 if shaped is not None:
                     stubs[server] = shaped
-    if _is_file_id(name):
-        from kiro_crew.mate_config import mate_config_path
-
-        mates = mate_overlay_dir(overlay_dir)
-        # Named like the Bot's own file, as the pass writes it (:func:`_write_each`).
-        own = mates / f"{mate_config_path(name).stem}.json"
-        overlay = None if mate_dir_refused(mates) else _read_mate_overlay(own)
-        if overlay is not None and overlay.get("name") != mate_identity(name):
-            logger.warning("crewmate overlay for %r carries another identity; no stubs", name)
-            overlay = None
-        for server, entry in _servers((overlay or {}).get("mcpServers")).items():
-            if server in base_servers:
-                continue  # a base server always wins the merge
-            shaped = _governed_stub(entry, governed.get(server))
-            if shaped is not None:
-                stubs[server] = shaped
+    own = _own_overlay(overlay_dir, name) or {}
+    for server, entry in _servers(own.get("mcpServers")).items():
+        if server in base_servers:
+            continue  # a base server always wins the merge
+        shaped = _governed_stub(entry, governed.get(server))
+        if shaped is not None:
+            stubs[server] = shaped
     return {"name": MATE_WORKER_AGENT, "mcpServers": stubs}
+
+
+def _is_stub(entry: Any) -> bool:
+    """Whether overlay *entry* is one the gateway wrapped."""
+    return isinstance(entry, dict) and bool(
+        entry.get(_WRAPPER_MARKER) or entry.get(_WRAPPER_MARKER_LEGACY)
+    )
 
 
 def _governed_stub(entry: Any, mounted: Any) -> dict[str, Any] | None:
@@ -659,9 +684,7 @@ def _governed_stub(entry: Any, mounted: Any) -> dict[str, Any] | None:
     """
     from kiro_crew.mcp_cleanup import mcp_entry_is_muted, mcp_entry_is_registry_governed
 
-    if not isinstance(entry, dict) or not (
-        entry.get(_WRAPPER_MARKER) or entry.get(_WRAPPER_MARKER_LEGACY)
-    ):
+    if not _is_stub(entry):
         return None
     if (
         not isinstance(mounted, dict)

@@ -176,7 +176,7 @@ def add_agent_abilities(
         )
     except WorkerKitError as exc:
         raise AgentAbilitiesRefused(exc.code, exc.detail) from exc
-    return view, routed_entries(added)
+    return view, routed_entries(member, added)
 
 
 __all__ = [

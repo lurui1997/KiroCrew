@@ -436,9 +436,13 @@ def get(member: str, catalog: dict[str, str]) -> dict:
     Every row is ``state="local"``; ``revision`` locks the file bytes. The view
     goes through ``safe_view``, so transport credentials show as ``[REDACTED]``.
     """
+    return _view(member, _load_spec(member)[1], catalog)
+
+
+def _view(member: str, spec: dict, catalog: dict[str, str]) -> dict:
+    """:func:`get`'s view of *spec*, one read or one write of *member*'s file."""
     from kiro_crew.agent_capabilities import _rows, safe_view
 
-    path, spec = _load_spec(member)
     rows = _rows(spec, catalog)
     output = _view_rows(rows, _approval_rows(member, rows), _listed_skills(spec))
     return safe_view(
@@ -853,7 +857,9 @@ def put(member: str, body: Any, catalog: dict[str, str]) -> dict:
     No fork, no ``crew-`` draft, no ``forked_from``/``private_to`` lineage, no
     binding repoint. Governance-sanitised, ``name`` pinned, optimistic-locked on
     the file bytes. Held under the mate-dir spec lock so a concurrent reader
-    never sees a half-written file.
+    never sees a half-written file. The answer is the view of the spec this save
+    committed, not a new read: a hand edit takes no lock, and its revision beside
+    this save's rows would let the next save overwrite an edit nobody saw.
     """
     from kiro_crew.agent import agents_spec_lock
     from kiro_crew.platform.governance import sanitize_agent_config_governance
@@ -879,8 +885,9 @@ def put(member: str, body: Any, catalog: dict[str, str]) -> dict:
             # Nothing to write (a no-op edit, governance stripped the delta, or
             # only a base approval moved, which lives in the record).
             revocations.record(member, [], regrants)
-            return get(member, catalog)
-        atomic_write(path, json.dumps(new_spec, indent=2) + "\n", restrict_to_owner=True)
+            return _view(member, spec, catalog)
+        text = json.dumps(new_spec, indent=2) + "\n"
+        atomic_write(path, text, restrict_to_owner=True)
         revocations.record(member, [], regrants)
     try:
         from kiro_crew.sel import sel
@@ -894,4 +901,4 @@ def put(member: str, body: Any, catalog: dict[str, str]) -> dict:
         )
     except Exception:
         logger.debug("SEL audit unavailable for the Bot edit", exc_info=True)
-    return get(member, catalog)
+    return _view(member, json.loads(text), catalog)

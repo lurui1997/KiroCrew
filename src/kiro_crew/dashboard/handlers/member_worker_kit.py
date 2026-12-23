@@ -64,7 +64,7 @@ async def api_member_worker_kit(request: web.Request) -> web.Response:
         def _add() -> tuple[dict, dict]:
             nonlocal policy_changed, routed
             view, policy_changed, added = mate_worker_kit.apply_reporting(name, body)
-            routed = routed_entries(added)
+            routed = routed_entries(name, added)
             return view, routed
 
         # Under the overlay refresh, so a gateway-routed server the add copies

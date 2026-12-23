@@ -1907,6 +1907,33 @@ own spec. One record keyed by template name.
   below (`live_sessions_apply_mcp_live`); a session that cannot apply it live picks it
   up on the next session.
 
+### A Bot's servers over the Crew API
+
+`/v1/crew/owner/bots/{slug}/mcp-servers` (`dashboard/crew_api_owner_bot_mcp.py`) lets the
+machine owner list, add, replace and remove the servers of a Bot's own agent file
+(`mates/agents/<id>.json`) with no dashboard. It saves through the service behind the
+Bot's Capabilities page, so the revision lock, the governance filter, the overlay refresh
+and the worker reload are the same.
+
+- **Who gets the server.** The Bot's worker sessions (`kirocrew-mate-worker`). The Bot's
+  own chat runs `kirocrew-mate-conductor` and does not get it, and neither does a
+  `POST /v1/responses` turn that names the Bot.
+- **When.** An idle worker reloads at once, a busy one when its turn ends.
+  `gateway_restart_required` in the answer means the MCP gateway needs a restart first;
+  until then a worker may start the server's earlier command ([Bot overlays](#bot-overlays)).
+- **Approvals.** A new server, or one with a changed launch field (every field but those in
+  `mcp_cleanup.NOT_LAUNCH_KEYS`, so the environment and headers count), starts with no saved
+  approval: one save writes the entry and removes them. A new value for a vault secret
+  changes no field, so it removes none. A wildcard approval the owner saved for every server still covers it.
+- **Values.** Environment variables and headers are stored as they are in the agent file,
+  and a read never gives them back. A `secret://` reference is refused here; one stored in
+  the dashboard reads as `stored_in: vault`. Removing the server takes its values out of
+  the agent file. A worker session that already started with it keeps an owner-only launch
+  record that holds them (`kas-mcp-launch/`, `acp/kas_env_launch.py`) while its engine
+  runs; one left behind is removed at a gateway start more than 7 days after it was written.
+- **Status.** `disabled`, or `not_checked`: no route tries a server, so an answer never
+  says that one works, nor why one does not start.
+
 ### Live reconcile: when no restart is needed at all
 
 kiro-cli 2.10.0+ watches `~/.kiro/agents` and `mcp.json` and reconciles a
@@ -3323,13 +3350,19 @@ gateway-routed server on a Bot that owns its file, and on the same refresh an
 one into that file. Routed is the rewriter's own
 rule: the name is in `mcp_gateway.stub_servers`, or, for a server whose env holds
 a `secret://` reference, its slash-free alias matches one there
-(`secret_uri.routed_for_secret_reference`). The save writes the file inside that
+(`secret_uri.routed_for_secret_reference`). A save that sets a server the gateway does
+not route runs the refresh too when the Bot's overlay still holds a stub of that name
+(`mate_overlays.stubbed_servers`), left by the entry it replaced or by a server removed
+earlier: a worker takes that stub in place of the file's entry. When the last routed server
+is turned off, the broker's apply removes every Bot overlay, so no stub is left to find.
+The save writes the file inside that
 refresh, and the Bot's idle workers
 are reloaded after it. When the refresh refuses (for example, the server's
 launch is a target the running daemon does not hold), or the running gateway
 does not route that server yet (a `mcp_gateway.stub_servers` change written
 outside the per-server share, `POST /api/mcp-gateway/servers/stub`, waits for
-the next gateway start), the overlay does not carry its stub and the
+the next gateway start), the overlay does not carry its stub, or still carries the old
+one, and the
 applied card, or the Add abilities pane's finished-add line, says the Bot's
 worker gets the server through the gateway only after a gateway restart, and
 where to restart it. The worker's

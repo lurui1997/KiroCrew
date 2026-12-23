@@ -1201,6 +1201,15 @@ async def _apply_mcp_stub(self: GatewayOrchestrator, *, launch_approved: bool = 
             self._mcp_stub_servers_started = frozenset()
             if configured:
                 await self._init_mcp_gateway(stub_servers=configured)
+            else:
+                # No pass follows to rewrite them, and a stub on disk means a worker
+                # may still get it (``mate_overlays.stubbed_servers``).
+                from kiro_crew.mcp_gateway.mate_overlays import drop_mate_overlays
+                from kiro_crew.mcp_gateway.rewriter import resolve_overlay_dir
+
+                await asyncio.to_thread(
+                    drop_mate_overlays, resolve_overlay_dir(self._cfg.mcp_gateway.overlay_dir)
+                )
     mgr = self._mcp_gateway_manager
     if self.dashboard_state is not None:
         self.dashboard_state._mcp_gateway_manager = mgr

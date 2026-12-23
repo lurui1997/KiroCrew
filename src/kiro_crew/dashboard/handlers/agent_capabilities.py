@@ -107,12 +107,11 @@ def _routes(name: str, entry: object, routed: Collection[str]) -> bool:
 
 
 def _put_routed(service: CapabilityService, name: str, body: object) -> tuple[dict, dict]:
-    """Save, and name the gateway-routed servers it gave a Bot's own file.
+    """Save, and name the servers it set whose stub in the Bot's overlay must change.
 
-    Routed: a ``set`` of an ``mcpServers`` entry the current
-    ``mcp_gateway.stub_servers`` routes (``_routes``), on a Bot that owns its
-    file. Only such a save changes what the Bot's overlay must carry. Answers
-    each routed id with its saved entry. Blocking.
+    Only a ``set`` of an ``mcpServers`` entry on a Bot that owns its file can need it
+    (:func:`routed_entries`): a removed server is mounted by no worker, so its stub is
+    not used, and the next server of its name finds it here. Blocking.
     """
     from kiro_crew.mate_capabilities import _load_spec
 
@@ -131,30 +130,42 @@ def _put_routed(service: CapabilityService, name: str, body: object) -> tuple[di
         return result, {}
     try:
         servers = _load_spec(name)[1].get("mcpServers") or {}
-    except Exception:  # noqa: BLE001 - the save is done; it only skips the refresh
+    except Exception:  # noqa: BLE001 - the save is done; the answer asks for a restart
         logger.warning("Could not read the routing after a Bot save", exc_info=True)
-        return result, {}
-    return result, routed_entries({i: servers.get(i) for i in ids})
+        return result, {i: {} for i in ids}
+    return result, routed_entries(name, {i: servers.get(i) for i in ids})
 
 
-def routed_entries(servers: dict[str, object]) -> dict[str, object]:
-    """The *servers* just saved in a Bot's own file that the current
-    ``mcp_gateway.stub_servers`` routes (``_routes``), each with its entry. Blocking."""
+def routed_entries(member: str, servers: dict[str, object]) -> dict[str, object]:
+    """The *servers* just saved in *member*'s own file whose overlay stub must change.
+
+    Each that the current ``mcp_gateway.stub_servers`` routes (``_routes``), with its
+    entry, and, with ``None``, each it does not route whose stub from an earlier pass is
+    still there: a new worker would start that stub's old target in place of the saved
+    entry. When that cannot be read, every server counts as routed, so the answer asks
+    for a restart unless the running gateway serves it. Blocking.
+    """
+    from kiro_crew.mcp_gateway.mate_overlays import stubbed_servers
+    from kiro_crew.mcp_gateway.rewriter import resolve_overlay_dir
+
     if not servers:
         return {}
     try:
-        stubs = frozenset(KiroCrewConfig.load().mcp_gateway.stub_servers)
-    except Exception:  # noqa: BLE001 - the save is done; it only skips the refresh
+        gateway = KiroCrewConfig.load().mcp_gateway
+        stubs = frozenset(gateway.stub_servers)
+        left = stubbed_servers(resolve_overlay_dir(gateway.overlay_dir), member)
+    except Exception:  # noqa: BLE001 - the save is done; the answer says what is not known
         logger.warning("Could not read the routing after a Bot save", exc_info=True)
-        return {}
-    return {i: entry for i, entry in servers.items() if _routes(i, entry, stubs)}
+        return dict(servers)
+    routed = {i: entry for i, entry in servers.items() if _routes(i, entry, stubs)}
+    return {**{i: None for i in servers if i in left}, **routed}
 
 
 async def save_and_refresh_overlays(save: Callable[[], tuple[dict, dict]]) -> dict:
     """Run *save* under the overlay refresh, so the Bot's worker gets its new routed stub.
 
     *save* writes the Bot's file and answers ``(result, routed)``: what the
-    route returns, and the gateway-routed servers the write gave the file
+    route returns, and the servers whose stub must change
     (:func:`routed_entries`). It runs as the refresh's ``register`` step, under the
     broker's refresh lock: a write landing between the refresh's probe and its
     publish would publish a stub for a target the daemon does not hold. With no
@@ -162,7 +173,8 @@ async def save_and_refresh_overlays(save: Callable[[], tuple[dict, dict]]) -> di
     A routed server the refresh did not publish as a stub (it asked for a
     restart, raised, found no broker, or the running broker does not serve that
     server yet) is surfaced as ``gateway_restart_required`` on the result: the
-    change card and **Add abilities** say so.
+    change card and **Add abilities** say so. So is a stub, left from an earlier
+    pass, of a server the gateway does not route when no refresh took it away.
     """
     from kiro_crew.dashboard.handlers.agents import _get_config_lock
     from kiro_crew.mcp_gateway.overlay_refresh import refresh_after_agent_change
@@ -191,7 +203,9 @@ async def save_and_refresh_overlays(save: Callable[[], tuple[dict, dict]]) -> di
     result, routed = box[0]
     applied = isinstance(refreshed, dict) and refreshed.get("applied") is True
     served = refreshed.get("serving_stub_servers", ()) if applied else ()
-    if any(not _routes(i, entry, served) for i, entry in routed.items()):
+    if routed and (
+        not applied or any(e is not None and not _routes(i, e, served) for i, e in routed.items())
+    ):
         result["gateway_restart_required"] = True
     return result
 

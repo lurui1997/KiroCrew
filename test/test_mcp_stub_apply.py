@@ -25,7 +25,7 @@ from kiro_crew.testing.wait import finished, until_parked
 def _cfg(stub: list[str]) -> SimpleNamespace:
     """A config whose read found both files whole, as ``live.load_last_valid`` checks."""
     return SimpleNamespace(
-        mcp_gateway=SimpleNamespace(stub_servers=list(stub)),
+        mcp_gateway=SimpleNamespace(stub_servers=list(stub), overlay_dir=""),
         _base_unreadable=False,
         _overlay_unreadable=False,
     )
