@@ -215,10 +215,9 @@ def _configured_kiro_hooks_dirs() -> list[str]:
     """The ``agent.kiro_hooks_dir`` folder Crew reads hooks from, as written and resolved.
 
     The setting as written (``~`` expanded, a relative one made absolute from this
-    process's directory, as the reader resolves it; a setting with a ``..`` part, which
-    the reader rejects, is never sealed, so no link on the way is skipped), so the seal
-    also holds a link on its way, then the
-    folder Crew resolves it to (``agent.resolved_kiro_hooks_dir``, which falls back to the
+    process's directory, and ``..`` normalized before links are followed, as the reader
+    resolves it), so the seal also holds a link on its way, then the folder Crew resolves
+    it to (``agent.resolved_kiro_hooks_dir``, which falls back to the
     default for an unset, rejected or unreadable setting). A setting that resolves to a
     default folder is kept when it is an accepted alias of it, so its link is pinned too.
     A fallback whose sensitive-path check could not finish in time is not a rejection:
@@ -235,11 +234,10 @@ def _configured_kiro_hooks_dirs() -> list[str]:
         value = (config.get("agent") or {}).get("kiro_hooks_dir")
         if not (isinstance(value, str) and value):
             return []
-        if os.pardir in Path(os.path.expanduser(value)).parts:
-            # The reader rejects a ``..`` part and reads the default, so even a setting
-            # that lands on a default folder names no accepted alias to pin.
-            return []
-        written = os.path.abspath(os.path.expanduser(value))  # as Crew resolves it
+        # ``..`` normalized before links are followed, as the reader and the fence do
+        # (``kiro_hooks._lexical_kiro_hooks_dir``).
+        written_path = Path(os.path.abspath(os.path.expanduser(value)))
+        written = str(written_path)
         if resolved in _default_kiro_hooks_dirs() and os.path.realpath(written) != resolved:
             # The reader also falls back when its sensitive-path check could not finish
             # in time, and reads the folder again once it can: fail closed like the
@@ -252,9 +250,9 @@ def _configured_kiro_hooks_dirs() -> list[str]:
             if reason is not None and not security.is_unverifiable_path_refusal(reason):
                 return []  # rejected as sensitive: Crew reads the default for it
             # The reader's other rules need no resolver: a setting they reject (``~``,
-            # outside $HOME, a Kiro state folder, a ``..`` part) is never sealed, so a
-            # stall cannot lock the agent's own state.
-            within = agent.kiro_hooks_dir_within_path_rules(Path(os.path.expanduser(value)))
+            # outside $HOME, a Kiro state folder or the scratch folder) is never sealed, so
+            # a stall cannot lock the agent's own state.
+            within = agent.kiro_hooks_dir_within_path_rules(written_path)
             if within is None:
                 return []
             # The folder the setting resolves to as the last entry, as on the accepted

@@ -124,6 +124,58 @@ def test_the_configured_hooks_directory_is_sealed_like_the_default(
 
 
 @_POSIX_ONLY
+def test_a_dotdot_setting_uses_its_lexically_normalized_folder(hooks_home: Path) -> None:
+    dotfiles = hooks_home / "dotfiles"
+    (dotfiles / "config").mkdir(parents=True)
+    hooks = dotfiles / "hooks"
+    hooks.mkdir()
+    (hooks / "guard.json").write_text("{}", encoding="utf-8")
+    _configure_hooks_dir("~/dotfiles/config/../hooks")
+
+    assert agent.resolved_kiro_hooks_dir() == hooks.resolve()
+    assert str(hooks) in sandbox._configured_kiro_hooks_dirs()
+    assert is_sensitive_write_path(str(hooks / "guard.json"))
+
+
+@_POSIX_ONLY
+def test_a_link_before_dotdot_cannot_redirect_the_configured_folder(hooks_home: Path) -> None:
+    dotfiles = hooks_home / "dotfiles"
+    expected = dotfiles / "hooks"
+    expected.mkdir(parents=True)
+    elsewhere = hooks_home / "elsewhere"
+    (elsewhere / "a" / "sub").mkdir(parents=True)
+    (elsewhere / "a" / "hooks").mkdir()
+    (dotfiles / "config").symlink_to(elsewhere / "a" / "sub")
+    _configure_hooks_dir("~/dotfiles/config/../hooks")
+
+    reader = agent.resolved_kiro_hooks_dir()
+    sealed = sandbox._configured_kiro_hooks_dirs()
+    fenced = security_paths._configured_kiro_hooks_targets()
+    assert reader == expected.resolve()
+    assert sealed == [str(expected)]
+    assert fenced == [str(expected).casefold()]
+    assert reader != (elsewhere / "a" / "hooks").resolve()
+
+
+@_POSIX_ONLY
+@pytest.mark.parametrize("folder", ["state", "scratch"])
+def test_a_case_variant_of_a_state_folder_is_rejected(
+    hooks_home: Path, monkeypatch: pytest.MonkeyPatch, folder: str
+) -> None:
+    if folder == "state":
+        configured = hooks_home / ".KIRO"
+    else:
+        monkeypatch.setenv("KIROCREW_HOME", str(hooks_home / ".kiro" / "crew"))
+        configured = hooks_home / ".kiro" / "crew" / "SCRATCH"
+    # A case-insensitive filesystem already has this folder under its real spelling.
+    configured.mkdir(parents=True, exist_ok=True)
+    _configure_hooks_dir(str(configured))
+
+    assert agent.resolved_kiro_hooks_dir() == hooks_home / ".kiro" / "hooks"
+    assert security_paths._configured_kiro_hooks_targets() == []
+
+
+@_POSIX_ONLY
 def test_an_absent_configured_hooks_directory_is_created_for_the_seal(hooks_home: Path) -> None:
     (hooks_home / ".kiro" / "hooks").mkdir()
     (hooks_home / "my").mkdir()
@@ -138,7 +190,6 @@ def test_an_absent_configured_hooks_directory_is_created_for_the_seal(hooks_home
 @pytest.mark.parametrize(
     ("form", "reason"),
     [
-        ("dotdot", "it has a '..' part"),
         ("home", "it is the home folder itself"),
         ("outside-home", "it resolves outside"),
         ("data-home", "it is or holds a Kiro state folder"),
@@ -155,10 +206,9 @@ def test_a_rejected_setting_is_reported_once_per_gateway_start(
     """The person's hooks in that folder stop running, so the per-turn reader says so once."""
     from kiro_crew.agent_materialization import kiro_hooks
 
-    monkeypatch.setattr(kiro_hooks, "_WARNED_REJECTED_KIRO_HOOKS_DIRS", set())
+    monkeypatch.setattr(kiro_hooks, "_WARNED_REJECTED_KIRO_HOOKS_DIR", None)
     (hooks_home / "real" / "x").mkdir(parents=True)
     value = {
-        "dotdot": "~/real/x/../hooks",
         "home": "~",
         "outside-home": str(hooks_home.parent / "outside" / "hooks"),
         "data-home": str(hooks_home / ".kiro" / "crew"),
@@ -179,6 +229,57 @@ def test_a_rejected_setting_is_reported_once_per_gateway_start(
     assert reason in warnings[0]
     assert str(hooks_home / ".kiro" / "hooks") in warnings[0]  # the folder read instead
     assert "do not run" in warnings[0]
+
+
+@_POSIX_ONLY
+def test_rejected_hooks_dir_warning_retains_one_fixed_size_fingerprint(
+    hooks_home: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    from kiro_crew.agent_materialization import kiro_hooks
+
+    monkeypatch.setattr(kiro_hooks, "_WARNED_REJECTED_KIRO_HOOKS_DIR", None, raising=False)
+    with caplog.at_level(logging.WARNING):
+        for index in range(20):
+            value = f"~/.ssh/hooks-{index}"
+            assert (
+                kiro_hooks.resolve_kiro_hooks_dir({"kiro_hooks_dir": value}, audit=False)
+                == hooks_home / ".kiro" / "hooks"
+            )
+    fingerprint = kiro_hooks._WARNED_REJECTED_KIRO_HOOKS_DIR
+    assert isinstance(fingerprint, str)
+    assert len(fingerprint) == 64
+    assert all(character in "0123456789abcdef" for character in fingerprint)
+
+
+@_POSIX_ONLY
+def test_rejected_hooks_dir_warning_repeats_only_after_an_accepted_setting(
+    hooks_home: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    from kiro_crew.agent_materialization import kiro_hooks
+
+    monkeypatch.setattr(kiro_hooks, "_WARNED_REJECTED_KIRO_HOOKS_DIR", None, raising=False)
+    rejected = {"kiro_hooks_dir": "~/.ssh/hooks"}
+    accepted = hooks_home / "accepted" / "hooks"
+    accepted.mkdir(parents=True)
+    with caplog.at_level(logging.WARNING):
+        kiro_hooks.resolve_kiro_hooks_dir(rejected, audit=False)
+        kiro_hooks.resolve_kiro_hooks_dir(rejected, audit=False)
+        assert (
+            kiro_hooks.resolve_kiro_hooks_dir({"kiro_hooks_dir": str(accepted)}, audit=False)
+            == accepted
+        )
+        assert kiro_hooks._WARNED_REJECTED_KIRO_HOOKS_DIR is None
+        kiro_hooks.resolve_kiro_hooks_dir(rejected, audit=False)
+    warnings = [
+        record
+        for record in caplog.records
+        if record.name == agent.logger.name and "agent.kiro_hooks_dir" in record.getMessage()
+    ]
+    assert len(warnings) == 2
 
 
 @_POSIX_ONLY
@@ -468,8 +569,6 @@ _REJECTED_FORMS = (
     "data-home",
     "kiro-home",
     "holds-kiro-home",
-    "dotdot-after-link",
-    "dotdot",
 )
 
 
@@ -497,10 +596,11 @@ def _lay_out_setting(
     if form == "default-link":  # the written form and the default folder coincide
         (home / "hooks-link").symlink_to(home / ".kiro" / "hooks")
         return "~/hooks-link", [home / "hooks-link"]
-    if form == "dotdot-after-link":  # the reader follows ``~/link`` before ``..``
-        (home / "real" / "child").mkdir()
-        (home / "link").symlink_to(home / "real" / "child")
-        return "~/link/../hooks", []
+    if form == "dotdot-after-link":
+        elsewhere = home / "elsewhere" / "child"
+        elsewhere.mkdir(parents=True)
+        (home / "real" / "link").symlink_to(elsewhere)
+        return "~/real/link/../hooks", []
     if form == "dotdot":
         return "~/real/x/../hooks", []
     if form == "kiro-dir":
@@ -865,19 +965,19 @@ def test_the_seal_reads_the_setting_once_for_both_spellings(
 
 @_POSIX_ONLY
 @pytest.mark.parametrize("backend", [BACKEND_NAMESPACE, BACKEND_SEATBELT])
-def test_a_dotdot_setting_that_aliases_the_default_folder_pins_no_alias(
+def test_a_dotdot_setting_that_aliases_the_default_folder_pins_the_alias(
     hooks_home: Path, backend: str
 ) -> None:
-    """The reader rejects the ``..`` and reads the default, so the alias is not the setting."""
+    """Lexical normalization gives the same accepted alias as its ``..``-free spelling."""
     default = hooks_home / ".kiro" / "hooks"
     default.mkdir()
     (hooks_home / "work").mkdir()
     alias = hooks_home / "hooks-link"
     alias.symlink_to(default)
     _configure_hooks_dir("~/work/../hooks-link")
-    assert agent.resolved_kiro_hooks_dir() == default  # rejected: Crew reads the default
-    assert sandbox._configured_kiro_hooks_dirs() == []
+    assert agent.resolved_kiro_hooks_dir() == default
+    assert sandbox._configured_kiro_hooks_dirs() == [str(alias), str(default)]
     request = SandboxRequest(tier="standard", backend=backend)
     plan = plan_confinement(request, sandbox._live_plan_host(request))
-    assert str(alias) not in plan.readonly
+    assert str(alias) in plan.readonly
     assert str(default) in plan.readonly

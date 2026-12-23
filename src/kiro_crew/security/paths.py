@@ -865,10 +865,10 @@ def _configured_kiro_hooks_targets() -> list[str]:
         value = agent_section.get("kiro_hooks_dir") if isinstance(agent_section, dict) else None
         if not (isinstance(value, str) and value and "\0" not in value):
             return []
-        if os.pardir in Path(os.path.expanduser(value)).parts:
-            return []  # the readers reject a ``..`` part
         from kiro_crew.config.paths import peek_data_home
 
+        # ``..`` normalized before links are followed, as the reader and the seal do
+        # (``kiro_hooks._lexical_kiro_hooks_dir``).
         written = os.path.abspath(os.path.expanduser(value))
         home = os.path.normpath(os.path.expanduser("~"))
         # ``kiro_state_roots`` as written, with no filesystem call here: the overrides
@@ -912,9 +912,16 @@ def _configured_kiro_hooks_targets() -> list[str]:
     resolved, real_home, real_scratch, *real_roots = answers
     if not resolved or not real_home or not _strictly_under(resolved, real_home):
         return []
-    if any(r and (r == resolved or _strictly_under(r, resolved)) for r in real_roots):
+    resolved_folded = resolved.casefold()
+    if any(
+        r and (r.casefold() == resolved_folded or _strictly_under(r.casefold(), resolved_folded))
+        for r in real_roots
+    ):
         return []  # holds Kiro state: the readers reject it too
-    if real_scratch and (real_scratch == resolved or _strictly_under(resolved, real_scratch)):
+    if real_scratch and (
+        real_scratch.casefold() == resolved_folded
+        or _strictly_under(resolved_folded, real_scratch.casefold())
+    ):
         return []  # in the agent scratch folder: the readers reject it too
     return list(dict.fromkeys(os.path.normpath(t).casefold() for t in (resolved, written)))
 

@@ -796,7 +796,9 @@ and Kiro Crew logs a warning naming it; keep one name per hook file. The same ho
 for an agent spec (`*.json`, `*.md`) directly in `~/.kiro/agents` that links to a file elsewhere. The folder `agent.kiro_hooks_dir`
 names, when Kiro Crew reads your hooks from there, is covered the same way, except
 that the links in it are not followed, so a file a hook there links to outside it
-stays writable, and a hook file there with a second hard link is not reported.
+stays writable, and a hook file there with a second hard link is not reported. A
+`..` part in the setting is resolved by its spelling, as `cd` does, before links in
+components ahead of it are followed.
 A chat that is already running when you change `agent.kiro_hooks_dir` reads hooks
 from the new folder at its next turn, but its sandbox keeps sealing the folder it
 started with, so start a new chat after you change the setting.
