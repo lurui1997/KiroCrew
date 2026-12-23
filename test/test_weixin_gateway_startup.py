@@ -64,12 +64,20 @@ class _Dispatcher:
     async def handle_message(self, *a: Any) -> None:
         return None
 
+    def _session_key(self, user_id: str, gen: int | None = None) -> str:
+        return user_id
+
 
 class _Store:
     homes: list[str] = []
 
     def __init__(self, home: str) -> None:
         _Store.homes.append(home)
+
+
+class _CursorStore:
+    def __init__(self, home: str) -> None:
+        self.home = home
 
 
 class _State:
@@ -92,6 +100,7 @@ def _fakes(_floor_monkeypatch: pytest.MonkeyPatch) -> None:
     _floor_monkeypatch.setattr(gw, "WeixinTransport", _Transport)
     _floor_monkeypatch.setattr(gw, "WeixinDispatcher", _Dispatcher)
     _floor_monkeypatch.setattr(gw, "ContextTokenStore", _Store)
+    _floor_monkeypatch.setattr(gw, "SyncCursorStore", _CursorStore)
     _floor_monkeypatch.setattr(gw, "TypingTicketCache", lambda: "typing-cache")
     _floor_monkeypatch.setattr(gw, "data_home", lambda: "/data-home")
     _floor_monkeypatch.setattr(gw, "_resolve_proxy", lambda: None)
@@ -151,6 +160,8 @@ class TestStart:
         assert (client.token, client.account_id) == ("tok", "acct1")
         assert _Store.homes == ["/data-home"]
         transport = _Transport.instances[0]
+        # The poll cursor is kept next to the reply context.
+        assert transport.kwargs["cursor_store"].home == "/data-home"
         assert transport.kwargs["dm_policy"] == "allowlist"
         assert transport.kwargs["allowed_user_ids"] == {"u1"}
         assert _Dispatcher.instances[0].kwargs["typing_cache"] == "typing-cache"
@@ -160,6 +171,7 @@ class TestStart:
         client = await _start(_orch(_weixin_base_url="https://ilink.example", _weixin_home="/h"))
         assert client.base_url == "https://ilink.example"
         assert _Store.homes == ["/h"]
+        assert _Transport.instances[0].kwargs["cursor_store"].home == "/h"
 
 
 class TestBadge:

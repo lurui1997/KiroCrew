@@ -773,11 +773,13 @@ class WeixinDispatcher:
     def _is_guest(self, user_id: str) -> bool:
         return self.transport is not None and self.transport.is_guest(user_id)
 
-    def _session_key(self, user_id: str) -> str:
+    def _session_key(self, user_id: str, gen: int | None = None) -> str:
         # A guest's bucket is per-peer and under the tool-less agent, as on
         # WhatsApp: never the operator's unified bucket (its history), and never a
         # key bound to a tooled session (`get_or_create` keeps a session's agent).
-        gen = self._conv.current_gen(user_id)
+        # ``gen=0`` gives the generation-free bucket, the same across resets.
+        if gen is None:
+            gen = self._conv.current_gen(user_id)
         guest = self._is_guest(user_id)
         return build_dm_session_key(
             "weixin",

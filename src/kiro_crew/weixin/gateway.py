@@ -19,6 +19,7 @@ from kiro_crew.messaging.driver import APPROVAL_AUTO, APPROVAL_INTERACTIVE
 from kiro_crew.weixin.client import (
     ILINK_BASE_URL,
     ContextTokenStore,
+    SyncCursorStore,
     TypingTicketCache,
     WeixinClient,
     _resolve_proxy,
@@ -91,6 +92,12 @@ async def maybe_start_weixin(orch: "GatewayOrchestrator") -> "WeixinClient | Non
             allowed_user_ids=allowed,
             dm_policy=dm_policy,
             dispatch=dispatcher.handle_message,
+            cursor_store=SyncCursorStore(home),
+            # A steered follow-up finishes with the turn of its SESSION, which
+            # senders share under the unified DM scope. Generation 0: the bucket,
+            # so an idle or daily reset between a turn and its follow-up does not
+            # split them.
+            session_key_of=lambda user_id: dispatcher._session_key(user_id, gen=0),
         )
         # The dispatcher's config applier pushes reloaded authorization fields at
         # the transport; wired after construction, like ``client``, and BEFORE
