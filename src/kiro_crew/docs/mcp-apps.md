@@ -179,6 +179,9 @@ its apps render.
 The flag picks the destination **at render time**, so flipping it does not move
 diagrams already in your scrollback — render a new one.
 
+A Bot's own chat follows the same setting. It hides tool calls, so there the app
+appears by itself, or as the side panel control when the setting is on.
+
 ## The `app` panel tab — a docking type with its own rules
 
 Side-panel hosting is not "the app, but in a tab." It is a **new tab kind** whose

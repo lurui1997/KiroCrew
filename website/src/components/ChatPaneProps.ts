@@ -166,6 +166,11 @@ export interface ChatPaneProps {
    *  is a link that opens it, so the words that read as a destination are one;
    *  without it the line is plain text. Only meaningful with `crewmate`. */
   onOpenCrewWorkLog?: () => void
+  /** MCP Apps open in the host's side panel (`dashboard.mcp_app_panel`): an app
+   *  row draws the control that calls `onOpenApp` instead of the app. Only
+   *  meaningful with `crewmate`. */
+  appInPanel?: boolean
+  onOpenApp?: (toolCallId: string) => void
   /** The host already knows, from data it holds at this render, that the
    *  slot's transcript has messages (a roster row, a slot record). Only then
    *  does the pane draw the transcript skeleton while its first page loads.

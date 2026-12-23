@@ -26,7 +26,7 @@ import { useStableMessageKey } from '../chat-core/transcript/useStableMessageKey
 import { useLanguageGeneration } from '../i18n/useLanguageGeneration'
 import CollapsibleToolGroup from '../pages/chat/CollapsibleToolGroup'
 import TurnBlock from '../pages/chat/TurnBlock'
-import { createDisplayItemReconciler, hasToolStep, isSynthesisInjection, opensDisplayTurn, REASONING_ROLES } from '../pages/chat/groupDisplayItems'
+import { createDisplayItemReconciler, CREWMATE_MCP_APP_ROLE, hasToolStep, isSynthesisInjection, opensDisplayTurn, REASONING_ROLES } from '../pages/chat/groupDisplayItems'
 import { isSubagentCompletionMessage } from '../lib/subagentCompletion'
 import { isHiddenSupersededSteer } from '../pages/chat/groupDisplayItems'
 import { isJumpTarget, useJumpReveal } from '../hooks/JumpRevealContext'
@@ -356,7 +356,7 @@ const ChatMessageList = memo(forwardRef<VirtualTranscriptHandle, ChatMessageList
       if (item.kind === 'single' && isSynthesisInjection(item.msg)) {
         flushTurn(true)
         turnItems.push(item)
-      } else if (item.kind === 'single' && opensDisplayTurn(item.msg)) {
+      } else if (item.kind === 'single' && (opensDisplayTurn(item.msg) || item.msg.role === CREWMATE_MCP_APP_ROLE)) {
         flushTurn(true)
         turns.push(item)
       } else {

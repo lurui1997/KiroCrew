@@ -64,6 +64,7 @@ import { type MembersPageSidePanelState } from './MembersPageSidePanel'
 import { MembersPageThreadHeader } from './MembersPageThreadHeader'
 import { createDraftFromHref, type GoneNotice, type PostCreateFailure, type ProfileCardOpen, type TFn } from './membersPageModel'
 import { type MembersPageCrewEditing } from './useMembersPageCrewEditor'
+import { type useMembersPageAppPanel } from './useMembersPageAppPanel'
 import { type MembersPageDrawers } from './useMembersPageDrawers'
 import { type MembersPageLayout } from './useMembersPageLayout'
 import { type MembersPageNavigation } from './useMembersPageNavigation'
@@ -600,6 +601,7 @@ interface MembersPageThreadColumnProps {
   rosterView: MembersPageRosterView
   thread: MembersPageThreadState
   sidePanel: MembersPageSidePanelState
+  appPanel: ReturnType<typeof useMembersPageAppPanel>
   threadView: MembersPageThreadView
   rosterSignals: MembersPageRosterSignals
   profileFlight: MembersPageProfileFlight
@@ -634,7 +636,7 @@ interface MembersPageThreadColumnProps {
 
 /** The page's main column: the thread, the team view, or an empty state. */
 export function MembersPageThreadColumn({
-  rosterRead, crewEditing, teamsRead, layout, profileCard, drawers, rosterView, thread, sidePanel, threadView,
+  rosterRead, crewEditing, teamsRead, layout, profileCard, drawers, rosterView, thread, sidePanel, appPanel, threadView,
   rosterSignals, profileFlight, navigation, teamView, navigate, location, activeName, setSearchParams,
   editingCrew, profile, gone, openCreate, openAdvanced, openQuick, threadColumnRef, postCreateError,
   setPostCreateError, postCreateDismissable, createHeld, importHeld, ownerCheckFailed, threadOutcome, slotsLoaded, active, leftCreateFailure,
@@ -968,6 +970,10 @@ export function MembersPageThreadColumn({
                     testId="member-fresh-start-error"
                   />
                 )}
+                {/* No hand-off: the ChatPane below holds the DM composer draft. */}
+                {appPanel.settingUnread && (
+                  <ErrorNotice message={t('components.kiroSignInNotice.config_unavailable')} askAgent={false} variant="inline" className="mx-4 mb-2" testId="member-app-panel-error" />
+                )}
                 {actionError && (
                   <ErrorNotice
                     message={actionError}
@@ -1230,6 +1236,8 @@ export function MembersPageThreadColumn({
                         crewmate={crewmateIdentity}
                         crewmateShown={threadView.chatUncovered}
                         onOpenCrewWorkLog={openCrewWorkLog}
+                        appInPanel={appPanel.appInPanel}
+                        onOpenApp={appPanel.revealAppInPanel}
                         onOpenCapabilities={openBotCapabilities}
                         // The roster row, already in memory, says whether this
                         // thread holds a message; absent (an older gateway)
