@@ -13,6 +13,7 @@ import HoverTip from '../../components/HoverTip'
 import Modal from '../../components/Modal'
 import SkillForm, { assembleSkillContent, parseSkillContent, skillPathProblem, skillPostPath, type SkillFormData } from '../../components/SkillForm'
 import SkillDirectoryBrowser from '../../components/SkillDirectoryBrowser'
+import SkillDraftingStatus from '../../components/SkillDraftingStatus'
 import SkillBrowserModal from '../../components/SkillBrowserModal'
 import DiffBlock from '../../components/DiffBlock'
 import ErrorBoundary from '../../components/ErrorBoundary'
@@ -560,6 +561,7 @@ export default function SkillsTab() {
 
   return (<>
     {confirmDialog}
+    <SkillDraftingStatus className="mb-2" />
     <PendingSkillsPanel
       sort={skillSort}
       askAgent={!detailEditing}
