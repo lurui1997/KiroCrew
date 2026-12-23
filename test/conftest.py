@@ -573,6 +573,7 @@ from conftest_resets_kiro_cli import (  # noqa: E402,F401 -- bound for pytest an
     _registry_governance_reachability_unknown,
     _tool_deferral_state_starts_empty,
 )
+from conftest_resets_knowledge_spend import _fresh_spend_estimates  # noqa: E402,F401
 from conftest_resets_launcher import (  # noqa: E402,F401 -- bound for pytest and importers
     _forget_resolved_bins,
     _no_background_launcher_check,
