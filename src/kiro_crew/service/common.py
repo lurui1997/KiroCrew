@@ -11,9 +11,13 @@ import sys
 from collections.abc import Mapping
 from dataclasses import dataclass
 from pathlib import Path, PurePath, PurePosixPath
+from typing import TYPE_CHECKING
 
 from kiro_crew.config import loader
-from kiro_crew.config.paths import CONFIG_DIR_NAME
+from kiro_crew.config.paths import CONFIG_DIR_NAME, _is_unsafe_home
+
+if TYPE_CHECKING:
+    from kiro_crew.platform.wheel_engine_layout import ManagedVenvLayout
 
 SERVICE_NAME = "kirocrew"  # systemd unit name (without .service)
 LAUNCHD_LABEL = "dev.kirocrew.gateway"  # launchd Label
@@ -131,13 +135,74 @@ def kirocrew_bin() -> str:
     # a later update's prune can remove it after this process exits.
     from kiro_crew.platform.tree_liveness import through_stable_link
 
+    layout = _service_account_layout()
     running = _running_install_bin()
     if running is not None:
-        return through_stable_link(running)
+        return through_stable_link(running, layout)
     found = shutil.which("kirocrew")
     if found:
-        return through_stable_link(found)
-    return through_stable_link(os.path.realpath(sys.argv[0]))
+        return through_stable_link(found, layout)
+    return through_stable_link(os.path.realpath(sys.argv[0]), layout)
+
+
+def _service_account_layout() -> "ManagedVenvLayout | None":
+    """The ``SUDO_USER`` account's managed-venv layout when this process acts for
+    that account from another home, else ``None`` (this process's own is right).
+
+    ``sudo -H kirocrew service install`` runs the user's own install with root's
+    ``HOME`` and without ``KIROCREW_HOME``, so this process's layout is one beside
+    root's data home, which holds none of the trees the unit and its AppArmor
+    profile name. A ``KIROCREW_HOME`` of ``~`` or ``~/...`` is read from the
+    account's home, as the service reads it. An explicit ``KIROCREW_VENV`` still
+    wins, and so does this process's own layout when it runs from one of its trees.
+    """
+    account = os.environ.get("SUDO_USER", "").strip()
+    if (
+        account in ("", "root")
+        or not sys.platform.startswith("linux")
+        or os.environ.get("KIROCREW_VENV", "").strip()
+    ):
+        return None
+    from kiro_crew.platform.wheel_engine_layout import (
+        ManagedVenvLayout,
+        running_from_managed_venv,
+    )
+    from kiro_crew.service import linux  # circular import: linux imports this module at load
+
+    if running_from_managed_venv():
+        return None
+    legacy = Path(f"{_service_data_home(linux._home_for_user(account))}-venv")
+    return ManagedVenvLayout(legacy=legacy, stable_link=legacy.with_name(f"{legacy.name}-current"))
+
+
+def _service_data_home(home: str) -> Path:
+    """The data home the installed service resolves when its ``HOME`` is *home*.
+
+    ``config_dir()``'s rule for the ``KIROCREW_HOME`` the service is given
+    (:func:`_service_crew_home`): one that leads to a system directory is ignored,
+    like an unset one, and the default data home is used.
+    """
+    crew_home = _service_crew_home()
+    if crew_home:
+        in_home = crew_home == "~" or crew_home.startswith("~/")
+        expanded = home + crew_home[1:] if in_home else os.path.expanduser(crew_home)
+        # realpath, not resolve(): that raises on a symlink loop.
+        override = Path(os.path.realpath(expanded))
+        if not _is_unsafe_home(override):
+            return override
+    return Path(home, CONFIG_DIR_NAME)
+
+
+def service_venv_layout() -> "ManagedVenvLayout":
+    """The managed-venv layout the installed service's program belongs to.
+
+    The one layout the unit's ``ExecStart`` and ``PATH``, its AppArmor attachment
+    and the status check of a loaded unit read, so they never disagree. This
+    process's own, except as :func:`_service_account_layout` says.
+    """
+    from kiro_crew.platform import wheel_engine
+
+    return _service_account_layout() or wheel_engine.managed_venv_layout()
 
 
 def service_exec_path(bin_path: str) -> str:
@@ -314,24 +379,32 @@ def service_environment(home: str) -> "dict[str, str]":
     port = os.environ.get("KIROCREW_PORT", "").strip()
     if port:
         env["KIROCREW_PORT"] = port
-    # Without KIROCREW_HOME the service resolves the default ~/.kiro/crew and
-    # silently starts a new, empty crew beside the one the installer uses.
-    # Made absolute because the service runs from a different cwd. A leading
-    # "~" stays as typed: config_dir() expands it against the baked HOME, and
-    # expanding it here would name root's home under `sudo -H`.
-    # Unstripped, because config_dir() resolves the raw value: a trimmed copy
-    # would name a different directory from the installer's own. Not
-    # normalized either: abspath() collapses ".." before symlinks resolve, so
-    # it could name another directory than config_dir()'s resolve().
-    # A pod's home is throwaway (`pod down` deletes it), so it is never baked.
-    crew_home = os.environ.get("KIROCREW_HOME", "")
-    if crew_home and not os.environ.get("KIROCREW_POD"):
-        env["KIROCREW_HOME"] = (
-            crew_home
-            if crew_home.startswith("~") or os.path.isabs(crew_home)
-            else os.path.join(os.getcwd(), crew_home)
-        )
+    crew_home = _service_crew_home()
+    if crew_home:
+        env["KIROCREW_HOME"] = crew_home
     return env
+
+
+def _service_crew_home() -> str:
+    """The ``KIROCREW_HOME`` baked into the installed service, or ``""`` for none.
+
+    Without it the service resolves the default ``~/.kiro/crew`` and silently
+    starts a new, empty crew beside the one the installer uses. Made absolute
+    because the service runs from a different cwd. A leading ``~`` stays as typed:
+    ``config_dir()`` expands it against the baked ``HOME``, and expanding it here
+    would name root's home under ``sudo -H``. Unstripped, because ``config_dir()``
+    resolves the raw value: a trimmed copy would name a different directory from
+    the installer's own. Not normalized either: ``abspath()`` collapses ``..``
+    before symlinks resolve, so it could name another directory than
+    ``config_dir()``'s ``resolve()``. A pod's home is throwaway (``pod down``
+    deletes it), so it is never baked.
+    """
+    crew_home = os.environ.get("KIROCREW_HOME", "")
+    if not crew_home or os.environ.get("KIROCREW_POD"):
+        return ""
+    if crew_home.startswith("~") or os.path.isabs(crew_home):
+        return crew_home
+    return os.path.join(os.getcwd(), crew_home)
 
 
 def service_dotenv(
@@ -587,7 +660,7 @@ def _persistable_path_entry(entry: str, home: str) -> str:
     toolbox_tools = PurePosixPath(home, ".toolbox", "tools")
     if PurePosixPath(entry).is_relative_to(toolbox_tools):
         return str(PurePosixPath(home, ".toolbox", "bin"))
-    return through_stable_link(entry)
+    return through_stable_link(entry, _service_account_layout())
 
 
 def _mise_shims_dir(home: str) -> str | None:
