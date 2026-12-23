@@ -1287,6 +1287,7 @@ class TestDeployProgressInterrupt:
 
         monkeypatch.setattr(wizard.ec2, "deploy", fake_deploy)
         monkeypatch.setattr(wizard, "_stream_progress", fake_stream)
+        monkeypatch.setattr(wizard, "end_aws_tree", lambda p: p.terminate())
         import pytest
 
         with pytest.raises(KeyboardInterrupt):
@@ -1332,6 +1333,7 @@ class TestDeployProgressInterrupt:
 
         monkeypatch.setattr(wizard.ec2, "deploy", fake_deploy)
         monkeypatch.setattr(wizard, "_stream_progress", fake_stream)
+        monkeypatch.setattr(wizard, "end_aws_tree", lambda p: p.terminate())
         import pytest
 
         with pytest.raises(RuntimeError, match="transient poll failure"):

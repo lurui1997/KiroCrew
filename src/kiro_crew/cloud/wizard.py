@@ -15,6 +15,7 @@ from __future__ import annotations
 import dataclasses
 import os
 import secrets
+import subprocess
 import sys
 import threading
 import time
@@ -27,6 +28,7 @@ from kiro_crew.cloud.aws import AWSError
 from kiro_crew.cloud.config import DEFAULT_REGION
 from kiro_crew.cloud.launch_state import LaunchState
 from kiro_crew.cloud.login_target import KiroLoginTarget, LoginTargetError
+from kiro_crew.deploy.engine import end_aws_tree
 from kiro_crew.validation import ValidationError
 
 _TOTAL_STEPS = 6
@@ -66,7 +68,7 @@ def _deploy_with_progress(
     # (main) thread can terminate it — otherwise the deploy runs on a daemon
     # thread whose run_aws KeyboardInterrupt handler never fires (the signal hits
     # the main thread), leaving the child (up to 1800s) orphaned.
-    deploy_proc: dict[str, object] = {}
+    deploy_proc: dict[str, subprocess.Popen[str]] = {}
 
     def _run() -> None:
         try:
@@ -127,15 +129,14 @@ def _wait_for_creating_stack(tag: str, profile: str, region: str) -> None:
     worker.join()
 
 
-def _terminate_deploy(proc: object) -> None:
-    """Best-effort SIGTERM→SIGKILL of an interrupted deploy child."""
+def _terminate_deploy(proc: subprocess.Popen[str]) -> None:
+    """Best-effort end of an interrupted deploy: the child and the CLI under it."""
     try:
-        if proc.poll() is None:  # type: ignore[attr-defined]
-            proc.terminate()  # type: ignore[attr-defined]
-            proc.wait(timeout=5)  # type: ignore[attr-defined]
+        if proc.poll() is None:
+            end_aws_tree(proc)
     except Exception:  # pragma: no cover - best effort on interrupt
         try:
-            proc.kill()  # type: ignore[attr-defined]
+            proc.kill()
         except Exception:
             pass
 

@@ -9,6 +9,7 @@ import json
 import logging
 import os
 import select
+import subprocess
 import sys
 import threading
 
@@ -17,7 +18,8 @@ import pytest
 from kiro_crew import platform_compat
 from kiro_crew import sandbox as kc_sandbox
 from kiro_crew import sandbox_launch_mark
-from kiro_crew.cloud import aws
+from kiro_crew.cloud import aws, wizard
+from kiro_crew.deploy import engine
 from kiro_crew.slack.gateway_runtime import service_boot
 from kiro_crew.testing.wait import FALLBACK_TIMEOUT_SECS, wait_until
 
@@ -220,32 +222,21 @@ class TestRunAws:
 
     def test_keyboard_interrupt_terminates_child(self, monkeypatch):
         class FakeProc:
-            terminated = False
-            killed = False
-
             def communicate(self, timeout):
                 raise KeyboardInterrupt
 
             def poll(self):
-                return None
-
-            def terminate(self):
-                self.terminated = True
-
-            def wait(self, timeout):
-                return 0
-
-            def kill(self):
-                self.killed = True
+                return 0  # the stop has ended it
 
         proc = FakeProc()
+        ended: list = []
         monkeypatch.setattr(aws, "wrap_argv", lambda argv, mode: (argv, ""))
         monkeypatch.setattr(aws, "popen_limited", lambda *a, **k: proc)
+        monkeypatch.setattr(engine, "end_aws_tree", ended.append)
 
         with pytest.raises(KeyboardInterrupt):
             aws.run_aws(["cloudformation", "deploy"])
-        assert proc.terminated is True
-        assert proc.killed is False
+        assert ended == [proc]
 
 
 @pytest.mark.parametrize(
@@ -526,18 +517,18 @@ class TestChokepointHumanActionGuard:
         assert rc == 0
 
 
-# A timed-out ``aws`` call returns promptly even while a child of the CLI holds the
-# pipes: ``proc.kill()`` stops only the CLI, so the drain is bounded. Real ``run_aws``
-# and ``popen_limited``; the stand-ins block on a pipe the test holds, so no sleep
-# decides how long anything runs.
+# A timed-out ``aws`` call returns promptly even while a process that left the CLI's
+# tree holds the pipes: ending the tree does not reach it, so the drain is bounded.
+# Real ``run_aws`` and ``popen_limited``; the stand-ins block on a pipe the test holds,
+# so no sleep decides how long anything runs.
 _JOIN_BOUND_SECS = 8
 
 
 def _stand_in_cli(hold_fd, ready_fd=None):
     """Argv for a python stand-in CLI that blocks until ``hold_fd`` reaches end of file.
 
-    With ``ready_fd`` it first forks a helper that inherits the piped stdout and
-    stderr, the shape of a process the CLI started that outlives a killed CLI. The
+    With ``ready_fd`` it first starts a helper that inherits the piped stdout and
+    stderr and whose parent has exited, so it is outside the CLI's tree. The
     helper writes one byte to ``ready_fd`` and then blocks on ``hold_fd`` too, holding
     the pipes until the test closes the other end of ``hold_fd``.
     """
@@ -545,9 +536,11 @@ def _stand_in_cli(hold_fd, ready_fd=None):
     if ready_fd is not None:
         src += (
             "if os.fork() == 0:\n"
-            "    os.write({ready}, b'r')\n"
-            "    os.read({hold}, 1)\n"
+            "    if os.fork() == 0:\n"
+            "        os.write({ready}, b'r')\n"
+            "        os.read({hold}, 1)\n"
             "    os._exit(0)\n"
+            "os.wait()\n"
         )
     src += "os.read({hold}, 1)\n"
     return [sys.executable, "-c", src.format(hold=hold_fd, ready=ready_fd)]
@@ -590,7 +583,7 @@ class TestATimedOutCallReturnsWhileAHelperHoldsThePipes:
     def test_a_timed_out_call_returns_while_a_helper_holds_the_pipes(self, monkeypatch):
         # The call times out at 2 s and drains for at most 1 s, well inside the join
         # bound, while the helper holds the pipes until `finally` closes `hold_w`.
-        monkeypatch.setattr(aws, "_POST_KILL_DRAIN_SECS", 1, raising=False)
+        monkeypatch.setattr(engine, "_POST_KILL_DRAIN_SECS", 1, raising=False)
         hold_r, hold_w = os.pipe()
         ready_r, ready_w = os.pipe()
         thread = None
@@ -667,6 +660,105 @@ class TestATimedOutCallReturnsWhileAHelperHoldsThePipes:
         assert rc == 0
         ran_in = os.path.realpath(out)
         assert ran_in == os.path.realpath(tmp_path), f"the CLI ran in {out}, not in {tmp_path}"
+
+
+#: The Linux sandbox launcher's shape: fork the CLI and wait for it. The stand-in CLI says
+#: it is up on one pipe and blocks on another. A shell, not Python: every case ends its
+#: own child, so none can be shared, and a shell has no interpreter to cold-start.
+_LAUNCHER_SRC = "(printf r >/dev/fd/{alive}; read x </dev/fd/{hold}) & wait"
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="the launcher forks")
+class TestAStoppedCallEndsTheCliUnderTheLauncher:
+    """No path that stops an ``aws`` call leaves the CLI the launcher forked running."""
+
+    @pytest.fixture
+    def cli_ended(self, tmp_path, monkeypatch):
+        """Route both chokepoints to the stand-in; the value says whether the CLI ended."""
+        hold_r, hold_w = os.pipe()
+        alive_r, alive_w = os.pipe()
+        argv = ["/bin/sh", "-c", _LAUNCHER_SRC.format(alive=alive_w, hold=hold_r)]
+        started: list = []
+
+        def _spawn(_argv, *, pass_fds=(), **kw):
+            fds = (*pass_fds, hold_r, alive_w)
+            proc = subprocess.Popen(argv, cwd=tmp_path, pass_fds=fds, **kw)
+            started.append(proc)
+            os.close(alive_w)  # the stand-ins hold the only write ends now
+            up, _, _ = select.select([alive_r], [], [], FALLBACK_TIMEOUT_SECS)
+            assert up and os.read(alive_r, 1) == b"r", "the stand-in CLI never started"
+            return proc
+
+        for module in (aws, engine):
+            monkeypatch.setattr(module, "resolve_aws_bin", lambda: "aws")
+            monkeypatch.setattr(module, "wrap_argv", lambda argv, **kw: (argv, None))
+            monkeypatch.setattr(module, "cgroup_scope_argv", lambda argv: argv)
+            monkeypatch.setattr(module, "popen_limited", _spawn, raising=False)
+        monkeypatch.setattr(aws, "assert_chokepoint_allowed", lambda a: None)
+
+        def _ended() -> bool:
+            # End of file: every process of the call has exited. Nothing else is written.
+            up, _, _ = select.select([alive_r], [], [], FALLBACK_TIMEOUT_SECS)
+            return bool(up) and os.read(alive_r, 1) == b""
+
+        try:
+            yield _ended
+        finally:
+            os.close(hold_w)  # whatever is still running reads end of file and exits
+            for proc in started:
+                proc.wait(timeout=FALLBACK_TIMEOUT_SECS)
+            os.close(hold_r)
+            os.close(alive_r)
+
+    def test_a_timed_out_cloud_call(self, cli_ended):
+        args = ["sts", "get-caller-identity"]
+        rc, out, err = aws.run_aws(args, timeout=1)  # flake-ok: the timeout under test
+        assert (rc, out) == (124, "")
+        assert err == "aws call timed out after 1s: sts get-caller-identity"
+        assert cli_ended()
+
+    def test_a_timed_out_deploy_call(self, cli_ended):
+        with pytest.raises(subprocess.TimeoutExpired) as caught:
+            engine.run_aws(["sts"], "", timeout=1)  # flake-ok: the timeout under test
+        assert (caught.value.timeout, caught.value.stdout) == (1, "")
+        assert cli_ended()
+
+    def test_an_interrupted_cloud_call(self, cli_ended):
+        def _interrupt(_proc):
+            raise KeyboardInterrupt
+
+        with pytest.raises(KeyboardInterrupt):
+            aws.run_aws(["sts", "get-caller-identity"], proc_sink=_interrupt)
+        assert cli_ended()
+
+    def test_a_wait_interrupted_by_ctrl_c(self, cli_ended):
+        def _interrupt_the_wait(proc):
+            real = proc.communicate
+
+            def _once(timeout):
+                proc.communicate = real
+                raise KeyboardInterrupt
+
+            proc.communicate = _once
+
+        with pytest.raises(KeyboardInterrupt):
+            aws.run_aws(["sts", "get-caller-identity"], proc_sink=_interrupt_the_wait)
+        assert cli_ended()
+
+    def test_a_deploy_the_wizard_stops(self, cli_ended):
+        proc = aws.popen_limited([], stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+        with proc.stdout, proc.stderr:
+            wizard._terminate_deploy(proc)
+            assert cli_ended()
+
+
+def test_on_windows_a_stopped_call_ends_the_tree_with_taskkill(monkeypatch):
+    ended: list = []
+    monkeypatch.setattr(engine, "IS_WINDOWS", True)
+    monkeypatch.setattr(engine, "kill_popen_tree", ended.append)
+    proc = object()
+    engine.end_aws_tree(proc)
+    assert ended == [proc]
 
 
 #: A stand-in ``credential_process`` helper: it writes its pid, then runs until the stop

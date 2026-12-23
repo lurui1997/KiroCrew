@@ -843,7 +843,7 @@ def terminate_popen_tree_pinned(proc: subprocess.Popen[Any], *, grace_secs: floa
 
 
 #: Bound on collecting a timed-out child's output once its tree is killed. The same
-#: bound as ``cloud/aws.py``'s ``_POST_KILL_DRAIN_SECS`` and the cron drain.
+#: bound as ``deploy/engine.py``'s ``_POST_KILL_DRAIN_SECS`` and the cron drain.
 _POST_KILL_DRAIN_SECS: float = 5
 
 #: The stdlib's own ``subprocess.run``, read once at import. The tree-killing arm below

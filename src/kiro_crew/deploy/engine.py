@@ -18,6 +18,7 @@ re-deriving it.
 """
 from __future__ import annotations
 
+import contextlib
 import json
 import logging
 import os
@@ -32,13 +33,18 @@ from collections.abc import Callable
 from typing import Any, NamedTuple, Optional
 
 from kiro_crew.name_grant_tables import _COMSPEC_SCRIPT_EXTENSIONS
-from kiro_crew.platform_compat import IS_WINDOWS, trusted_system_bin
+from kiro_crew.platform_compat import (
+    IS_WINDOWS,
+    kill_popen_tree,
+    terminate_popen_tree_pinned,
+    trusted_system_bin,
+)
 from kiro_crew.sandbox import (
     cgroup_scope_argv,
     launch_refused_pipe,
+    popen_limited,
     published_config_files,
     refused_by_config_save,
-    run_limited,
     scrub_agent_denied_env,
     without_python_env,
     wrap_argv,
@@ -616,6 +622,60 @@ def aws_spawn_command(sandboxed: list[str]) -> list[str] | WindowsCommandLine:
     return sandboxed
 
 
+# Bound on the drain after a stopped call's tree is ended: a process that left the
+# tree before the stop can still hold the piped stdout/stderr open.
+_POST_KILL_DRAIN_SECS = 5
+
+
+def end_aws_tree(proc: subprocess.Popen[Any]) -> None:
+    """End a started ``aws`` call: *proc* and every process under it.
+
+    On Linux *proc* is the sandbox launcher, which forks the CLI and only waits for
+    it, so a signal to *proc* alone leaves the CLI running. The tree is ended by pid,
+    each pinned to its start identity, never as a group: a session of its own would
+    take the terminal from a ``credential_process`` prompt, and a background group
+    would be stopped when it reads there.
+    """
+    if IS_WINDOWS:
+        kill_popen_tree(proc)
+    else:
+        terminate_popen_tree_pinned(proc)
+
+
+def finish_aws_call(proc: subprocess.Popen[str], timeout: float) -> tuple[str, str]:
+    """A started ``aws`` call's stdout and stderr; a timeout or interrupt ends its tree.
+
+    Raises ``TimeoutExpired`` only once the CLI has been ended, with what it wrote to
+    stdout as ``stdout`` ("" when a pipe stays open past :data:`_POST_KILL_DRAIN_SECS`).
+    """
+    try:
+        return proc.communicate(timeout=timeout)
+    except BaseException as exc:
+        end_aws_tree(proc)
+        drained = _drain_ended_call(proc)
+        if isinstance(exc, subprocess.TimeoutExpired):
+            exc.output = drained  # ``stdout`` reads the same value
+        raise
+
+
+def _drain_ended_call(proc: subprocess.Popen[str]) -> str:
+    """Collect an ended call's stdout, waiting at most :data:`_POST_KILL_DRAIN_SECS`.
+
+    On POSIX our read ends are closed when the bound expires. On Windows
+    ``communicate`` leaves a reader thread on each pipe, which closes it when its read
+    ends; a pipe another thread is reading is not closed from here.
+    """
+    try:
+        return proc.communicate(timeout=_POST_KILL_DRAIN_SECS)[0] or ""
+    except subprocess.TimeoutExpired:
+        if not IS_WINDOWS:
+            for pipe in (proc.stdout, proc.stderr):
+                if pipe is not None:
+                    with contextlib.suppress(OSError):
+                        pipe.close()
+        return ""
+
+
 def run_aws(
     args: list[str],
     profile: str,
@@ -707,18 +767,18 @@ def _run_aws_once(
     fds: tuple[int, ...] = ()
     try:
         mark, fds = launch_refused_pipe(env, cleanup)
-        proc = run_limited(  # noqa: S603 — fixed argv, sandbox-wrapped (aws_spawn_command)
+        child = popen_limited(  # noqa: S603 — fixed argv, sandbox-wrapped (aws_spawn_command)
             aws_spawn_command(sandboxed),
-            capture_output=True,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
             # The CLI writes UTF-8 because it inherits the PYTHONUTF8=1 that
             # ensure_utf8_console publishes, which aws-cli v1 and v2 honour.
             # A locale decode would read that as the Windows ANSI code page.
             **UTF8_TEXT,
-            timeout=timeout,
             stdin=stdin_arg,
             # The CLI finds a profile's ``credential_process`` helper by NAME on
             # the CHILD's PATH, and a desktop-app gateway hands the child the
-            # minimal launchd PATH. ``run_limited`` forwards this ``env`` untouched
+            # minimal launchd PATH. ``popen_limited`` forwards this ``env`` untouched
             # and sets no PATH of its own, so the child gets the env
             # ``cloud.aws.run_aws`` builds on too. ``aws_spawn_env`` APPENDS
             # :data:`_AWS_BIN_DIRS`, the dirs the ``aws`` head itself is resolved
@@ -733,6 +793,8 @@ def _run_aws_once(
             env=env,
             pass_fds=fds,
         )
+        out, err = finish_aws_call(child, timeout)
+        proc = subprocess.CompletedProcess(argv, child.returncode, out, err)
         refused = proc.returncode > 0 and refused_by_config_save(proc.stderr or "", seen, mark)
     finally:
         for fd in fds:
