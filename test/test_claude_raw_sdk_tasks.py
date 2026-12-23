@@ -401,6 +401,49 @@ async def test_a_task_that_is_not_a_workflow_draws_no_card() -> None:
     assert _rosters(events) == []
 
 
+def _at_work(client: AcpClient, *messages: JsonRpcMessage) -> bool | None:
+    """What *client* says of its agents once it has read *messages*."""
+    for message in messages:
+        assert raw_sdk_tasks.take(client, message)
+    return raw_sdk_tasks.agents_at_work(client)
+
+
+def test_a_late_end_of_an_earlier_run_does_not_end_a_resumed_agent() -> None:
+    client = _client()
+    assert _at_work(client, _started("a1", "local_agent", run_id="r1"))
+    late = _notified("a1", "completed", run_id="r1")
+    assert _at_work(client, _started("a1", "local_agent", run_id="r2"), late)
+    assert _at_work(client, _notified("a1", "completed", run_id="r2")) is False
+
+
+@pytest.mark.parametrize("status", ["paused", "pending", "running"])
+def test_a_status_that_is_no_end_leaves_an_agent_at_work(status) -> None:
+    assert _at_work(_client(), _started("a1", "local_agent"), _updated("a1", status=status))
+
+
+def test_a_workflow_is_at_work_beside_any_number_of_shells() -> None:
+    client = _client()
+    shells = [f"s{i}" for i in range(raw_sdk_tasks.MAX_TRACKED_TASKS + 1)]
+    started = [_started(s, "local_bash", is_backgrounded=True) for s in shells]
+    assert _at_work(client, *started) is False
+    assert _at_work(client, _started("w1", "local_workflow"))
+    assert _at_work(client, _updated("w1", status="completed")) is False
+    # One whose start was not read is told by its rows.
+    assert _at_work(client, _progress("w2", [_agent_row(1, "start")]))
+
+
+@pytest.mark.asyncio
+async def test_a_background_agent_makes_no_card_and_no_notice() -> None:
+    client = _client()
+    events = await _turn(client, [_started("a1", "local_agent", is_backgrounded=True)])
+    assert raw_sdk_tasks.agents_at_work(client)
+    events += await _turn(
+        client, [_updated("a1", status="completed"), _notified("a1", "completed")]
+    )
+    assert _rosters(events) == [] and _notices(events) == [] and not client._raw_sdk.tasks
+    assert raw_sdk_tasks.agents_at_work(client) is False
+
+
 @pytest.mark.asyncio
 async def test_a_runs_agents_and_strings_are_bounded() -> None:
     long_label = "y" * (NATIVE_CHILD_LABEL_CAP * 3)

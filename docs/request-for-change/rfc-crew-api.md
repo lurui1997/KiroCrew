@@ -1105,6 +1105,50 @@ The setting is changed in the config file or with `kirocrew config set`. The set
 
 The Kiro relay is a separate path with its own rules and is outside this amendment.
 
+#### 8.1 A Bot that is stuck (proposed amendment, 2026-12-23)
+
+`GET /v1/crew/owner/bots/{slug}/health` tells the owner whether the Bot's own chat is moving. It
+answers the state of the chat, the state of its engine, how many messages are queued, whether
+sub-agents or a workflow of the chat run and, while a turn runs, when the turn started, when something
+last happened in it and what it waits for: an approval, an answer to a question, its workers, a timer
+it set, a rate limit, a retry, the engine, or nothing.
+
+1. `stalled` is the verdict the dashboard's session health already gives: no progress for
+   `stall_after_seconds`. The API adds no second threshold. A turn that waits for a person is never
+   `stalled`.
+2. `GET /v1/crew/owner/bots/{slug}` keeps its body.
+3. While a Bot's turn runs, a change of `status`, `waiting_for` or `stalled` is sent on the owner's
+   instance stream as `bot.health.changed`. The event carries the Bot's name and fixed words, never
+   message text. The state is sampled, so a wait shorter than one sample may send no event. The read is
+   the truth; the event says when to read.
+4. `status` tells of a turn only. Sub-agents and workflows can run with no turn in the chat, so
+   `workers` tells of them:
+   - `running`: at least one runs or waits to start.
+   - `none`: all of them could be counted, and none runs.
+   - `unknown`: they could not all be counted. They could not be read, more sub-agents of the engine ran
+     at once than the gateway keeps count of, or the engine does not tell when its sub-agents end.
+
+   A client treats `unknown`, and any value it does not know, as "some may be running": it does not end or
+   replace the Bot's session on that answer, reads again later, or has the owner look at the chat on the
+   dashboard. After more ran than are counted, `unknown` stays until the Bot has a new engine session.
+   `engine` is `unknown` when the engine could not be asked.
+5. The API shows a stuck Bot and does not end the turn. The owner does that on the dashboard: Stop if a
+   turn runs, then Reload session. Reload session is refused while a turn runs.
+
+After the gateway dies. This was measured on a real gateway that was ended with SIGKILL while a Bot's
+turn ran.
+
+6. No terminal event is sent for that turn, because nothing is left to send it.
+7. After the gateway starts again the turn does not read as running: `health` answers `idle` with no
+   `turn`, and the chat's row in `GET /v1/crew/chats` is `idle`. The transcript holds a row that says the
+   turn was interrupted.
+8. The owner's instance stream may answer `410 resync_required` to an old cursor. The caller then reads
+   `health` and the transcript and goes on from `latest_seq`.
+9. The message is not sent again. The next message starts a new engine session.
+
+It is the machine owner's alone; an app reads the feature `bot_health` of `GET /v1/crew/capabilities`
+as `false`.
+
 ### 9. Versioning and compatibility
 
 | Level | Where | Changes when |

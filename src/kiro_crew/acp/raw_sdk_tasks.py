@@ -11,12 +11,14 @@ as the extension notification ``_claude/sdkMessage`` ``{sessionId, message}``
 
 * ``task_started`` -- a task registered: its ``task_id``, ``task_type``
   (``local_bash`` for a shell command and for a Monitor, ``local_workflow`` for a
-  Workflow run), ``description``, ``is_backgrounded``, the ``ambient`` and
+  Workflow run, ``local_agent`` for a subagent), ``description``, ``is_backgrounded``, the ``ambient`` and
   ``skip_transcript`` flags of a housekeeping task, and ``owned_by_subagent`` /
   ``parent_task_id`` on a shell an agent launched (a subagent, or an agent inside a
   Workflow run), whose end Claude Code reports to that agent. Only Workflow runs and
   the shells the main thread launched are kept (:data:`MAX_TRACKED_TASKS` of them, the
-  one with nothing left to report dropped first, :func:`_evictable`). Every task frame
+  one with nothing left to report dropped first, :func:`_evictable`). Whether a subagent
+  or a Workflow run is still at work is kept apart from them (:func:`_note_agent_run`),
+  and nothing is drawn from it. Every task frame
   may name its ``run_id``: a resumed task keeps its ``task_id`` and opens a new run, and
   one task's run ids sort, as plain strings, in the order the runs opened. A start
   naming another run than an ended task's replaces its record (:func:`_resumes`), and a
@@ -132,9 +134,10 @@ RAW_SDK_MESSAGE_FILTER: tuple[dict[str, str], ...] = tuple(
     {"type": SDK_TYPE_SYSTEM, "subtype": subtype} for subtype in _SUBTYPES
 )
 
-#: ``task_type`` of a shell command or a Monitor, and of a Workflow run.
+#: ``task_type`` of a shell command or a Monitor, of a Workflow run and of a subagent.
 TASK_TYPE_SHELL = "local_bash"
 TASK_TYPE_WORKFLOW = "local_workflow"
+TASK_TYPE_AGENT = "local_agent"
 _TRACKED_TASK_TYPES = frozenset({TASK_TYPE_SHELL, TASK_TYPE_WORKFLOW})
 
 #: How a task ended, by ``task_notification.status`` and by a final
@@ -214,6 +217,15 @@ class TaskRecord:
 
 
 @dataclass
+class AgentRun:
+    """The latest run of a subagent or a Workflow, for :func:`agents_at_work`. A
+    housekeeping task is no activity and is kept as ended."""
+
+    run_id: str = ""
+    ended: bool = False
+
+
+@dataclass
 class TurnWorkflows:
     """Whether a Workflow of the session ran at any time in one turn (:func:`track_turn`).
 
@@ -248,6 +260,11 @@ class RawSdkState:
     #: :data:`MAX_TRACKED_TASKS`, since the last drain said them.
     dropped: int = 0
     untracked: int = 0
+    #: The session's subagents and Workflow runs by task id (:func:`_note_agent_run`), and
+    #: whether one more started while :data:`MAX_TRACKED_TASKS` of them ran. Nothing says
+    #: when that one ends, so it stays true for the session's life.
+    agent_runs: dict[str, AgentRun] = field(default_factory=dict)
+    agent_runs_incomplete: bool = False
     #: The running turn's, or the last one's (:func:`track_turn`).
     turn_workflows: TurnWorkflows = field(default_factory=TurnWorkflows)
     #: The session whose shells this state put in the background-task record
@@ -361,6 +378,8 @@ def _read(state: RawSdkState, message: dict[str, Any]) -> None:
         _retried(state, message)
         return
     task_id = _task_id(message)
+    if task_id is not None:
+        _note_agent_run(state, task_id, message)
     if task_id is None or _late(state.tasks.get(task_id), _run_id(message)):
         return
     if subtype == SUBTYPE_TASK_STARTED:
@@ -384,7 +403,7 @@ def _run_id(message: dict[str, Any]) -> str:
     return run_id if isinstance(run_id, str) and _TASK_ID.match(run_id) else ""
 
 
-def _late(record: TaskRecord | None, run_id: str) -> bool:
+def _late(record: TaskRecord | AgentRun | None, run_id: str) -> bool:
     """Whether a frame naming *run_id* belongs to a run of *record*'s task that opened
     before the one recorded: one task's run ids sort in the order the runs opened, so
     such a frame is late."""
@@ -455,6 +474,61 @@ def track_turn(client: Any) -> TurnWorkflows:
         )
     )
     return state.turn_workflows
+
+
+def agents_at_work(client: Any) -> bool | None:
+    """Whether a subagent or a Workflow run of *client*'s session has not ended.
+
+    ``None`` when that is not known: more ran at once than are kept here and every kept
+    one has ended, or the session showed children that no task frame told of.
+    """
+    state = getattr(client, "_raw_sdk", None)
+    runs = state.agent_runs if isinstance(state, RawSdkState) else {}
+    if any(not run.ended for run in runs.values()):
+        return True
+    if isinstance(state, RawSdkState) and state.agent_runs_incomplete:
+        return None
+    # On a shared runtime *client* is the session's provider; its handle counts the children.
+    counter = getattr(client, "_handle", None) or client
+    seen = getattr(counter, "report_native_children", None)
+    return None if not runs and callable(seen) and seen(None) else False
+
+
+def _note_agent_run(state: RawSdkState, task_id: str, message: dict[str, Any]) -> None:
+    """Keep whether the subagent or Workflow run *task_id* is still at work.
+
+    An ended run is kept until a newer one needs its place, so a late frame of an earlier
+    run is told by its ``run_id``.
+    """
+    run_id, kept = _run_id(message), state.agent_runs.get(task_id)
+    if _late(kept, run_id):
+        return
+    subtype = message.get("subtype")
+    if subtype == SUBTYPE_TASK_STARTED:
+        if message.get("task_type") in (TASK_TYPE_AGENT, TASK_TYPE_WORKFLOW):
+            _keep_agent_run(state, task_id, AgentRun(run_id, _housekeeping(message)))
+    elif subtype == SUBTYPE_TASK_PROGRESS:
+        # A Workflow whose start was not read.
+        if kept is None and isinstance(message.get("workflow_progress"), list):
+            _keep_agent_run(state, task_id, AgentRun(run_id))
+    elif kept is not None:
+        patch = message.get("patch")
+        status = patch.get("status") if isinstance(patch, dict) else None
+        if _end(_PATCH_ENDS, status) or _end(_NOTIFIED_ENDS, message.get("status")):
+            kept.ended = True
+
+
+def _keep_agent_run(state: RawSdkState, task_id: str, run: AgentRun) -> None:
+    """Keep *run* under :data:`MAX_TRACKED_TASKS`, in the place of the oldest ended one.
+    With all of them running it is not kept, and the state says so."""
+    runs = state.agent_runs
+    if task_id not in runs and len(runs) >= MAX_TRACKED_TASKS:
+        ended = next((tid for tid, kept in runs.items() if kept.ended), None)
+        if ended is None:
+            state.agent_runs_incomplete = state.agent_runs_incomplete or not run.ended
+            return
+        del runs[ended]
+    runs[task_id] = run
 
 
 def on_cards_lost(client: Any, callback: Callable[[], None]) -> None:

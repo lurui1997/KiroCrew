@@ -197,6 +197,10 @@ class Features(BaseModel):
     }
     approvals: bool | None = None
     background: bool | None = None
+    bot_health: bool | None = None
+    """
+    Amendment, 2026-12-23, proposed: whether GET /v1/crew/owner/bots/{slug}/health is served and bot.health.changed is sent. False to an app credential.
+    """
     chat_create: bool | None = None
     """
     Whether POST /v1/crew/chats, for the machine owner, can be used. It is false while Shared Crew is on, to an app credential, and to a caller the gateway cannot tell is the machine owner, whose create is 403 owner_only (amendment, 2026-12-23, proposed).
@@ -2014,7 +2018,7 @@ class Event(BaseModel):
     """
     type: str
     """
-    Open enum. Known values: conversation.created, conversation.deleted, conversation.updated, turn.started, message.created, tool.called, tool.completed, plan.updated, approval.requested, approval.decided, turn.completed, grant.revoked, notice, bot.reply, bot.turn.completed, chat.turn.completed, chat.created, chat.updated, chat.closed, chat.turn.started, response.completed, response.failed, response.incomplete, response.cancelled. Open set: a later server may send others.
+    Open enum. Known values: conversation.created, conversation.deleted, conversation.updated, turn.started, message.created, tool.called, tool.completed, plan.updated, approval.requested, approval.decided, turn.completed, grant.revoked, notice, bot.reply, bot.turn.completed, bot.health.changed, chat.turn.completed, chat.created, chat.updated, chat.closed, chat.turn.started, response.completed, response.failed, response.incomplete, response.cancelled. Open set: a later server may send others.
     """
 
 
@@ -2392,6 +2396,58 @@ class OwnerApprovalList(BaseModel):
     has_more: bool
     last_id: str | None = None
     object: Literal["list"]
+
+
+class Turn(BaseModel):
+    """
+    null when no turn runs.
+    """
+
+    last_activity_at: int
+    """
+    Unix seconds.
+    """
+    stalled: bool
+    started_at: int
+    """
+    Unix seconds.
+    """
+    waiting_for: str
+    """
+    What a Bot's running turn waits for. Open enum. approval and question wait for a person. workers: the turn called for Kiro Crew sub-agents and waits for them; whether any sub-agent runs is the workers field of the health read. timer: the turn set itself a wait that has not ended. rate_limit: the model provider limits requests and the turn is tried again. retry: the turn is tried again for another reason. engine: the engine has sent nothing yet in this turn. none: none of these was seen; an engine that goes silent later shows as stalled. Known values: none, approval, question, workers, timer, rate_limit, retry, engine. Open set: a later server may send others.
+    """
+
+
+class OwnerBotHealth(BaseModel):
+    bot: str
+    """
+    The Bot's name.
+    """
+    engine: str
+    """
+    The engine session of the Bot's chat. stopped: its process has ended. not_started: none is held, so the next message starts one. unknown: the engine could not be asked. Known values: running, stopped, starting, not_started, unknown. Open set: a later server may send others.
+    """
+    object: Literal["bot.health"]
+    queued: int
+    """
+    Messages that wait for the running turn to end.
+    """
+    stall_after_seconds: int
+    """
+    How long a turn may go without progress before stalled is true.
+    """
+    status: str
+    """
+    Known values: idle, running. Open set: a later server may send others.
+    """
+    turn: Turn | None
+    """
+    null when no turn runs.
+    """
+    workers: str
+    """
+    Whether sub-agents or a workflow of the Bot's chat run, of Kiro Crew or of the engine. They can run while status is idle. running: at least one runs or waits to start. none: all of them could be counted and none runs. unknown: they could not all be counted. They could not be read, more sub-agents of the engine ran at once than the gateway keeps count of, or the engine does not tell when they end. Treat unknown, and any value you do not know, as some may be running: do not end or replace the Bot's session on it, read again later, or look at the chat on the dashboard. A shell command in the background is not counted. Known values: none, running, unknown. Open set: a later server may send others.
+    """
 
 
 class Quota(BaseModel):

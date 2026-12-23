@@ -54,6 +54,7 @@ from kiro_crew.acp.raw_sdk_tasks import (
     END_STOPPED,
     NOTICE_KIND_API_RETRY,
     NOTICE_KIND_TASK_ENDED,
+    agents_at_work,
     expect_dashboard_turn,
 )
 from kiro_crew.acp.raw_sdk_tasks import live_card_ids as live_background_card_ids
@@ -199,7 +200,8 @@ __all__ = [
     # Claude Code's background work (``acp/raw_sdk_tasks.py``): the kinds of the two
     # notices it makes, how a task ended, the row type of a Workflow agent's card, the
     # mark that has a dashboard turn's stream draw them, the cards the harness still
-    # runs, and the watch that says when the client lost them.
+    # runs, the watch that says when the client lost them, and whether a subagent or a
+    # Workflow run is still at work.
     "BackgroundCardRow",
     "END_COMPLETED",
     "END_FAILED",
@@ -207,6 +209,7 @@ __all__ = [
     "NOTICE_KIND_API_RETRY",
     "NOTICE_KIND_TASK_ENDED",
     "expect_dashboard_turn",
+    "agents_at_work",
     "live_background_card_ids",
     "on_background_cards_lost",
     # A call whose own silence timer ended the turn, handed back to the model on
