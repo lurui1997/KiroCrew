@@ -4,7 +4,9 @@ This file is not imported by the gateway. ``cloud/host_pod_scripts.py`` reads it
 source, and every script it sends through the host's lane carries it (compressed) and
 runs it on the host as ``<python> job.py <verb> <args>``, with the first Python 3.7 or
 later the script finds (``cloud/host_python.py``). So it runs on the host's own
-interpreter (Python 3.9 on Amazon Linux 2023), imports only the standard library, and
+interpreter (often an older Python 3), imports only the standard library and its
+siblings ``host_pod_job_env`` (where each tool is) and ``host_pod_job_probe`` (the attach
+preflight), written into the same folder, and
 never imports Kiro Crew: on ``up`` the host does not yet have the commit it is asked to
 run.
 
@@ -70,6 +72,13 @@ import sys
 import tempfile
 import time
 from typing import Callable
+
+try:  # imported from the package (the gateway's tests)
+    from . import host_pod_job_env as job_env
+    from . import host_pod_job_probe as job_probe
+except ImportError:  # run on the host: the siblings the script wrote into the same folder
+    import host_pod_job_env as job_env  # type: ignore[no-redef]
+    import host_pod_job_probe as job_probe  # type: ignore[no-redef]
 
 ROOT = os.path.expanduser("~/kirocrew-host-pods")
 MARK = "KCHP-RESULT "
@@ -199,25 +208,222 @@ def check(pattern: "re.Pattern[str]", value: str, what: str) -> str:
 
 
 def kirocrew() -> str:
-    path = os.path.expanduser("~/.local/bin/kirocrew")
-    found = path if os.access(path, os.X_OK) else shutil.which("kirocrew")
+    found = installed_kirocrew()
     if not found:
         raise JobError("not_installed", "kirocrew is not installed for this user")
     return found
 
 
+def installed_kirocrew() -> str:
+    """The host's own ``kirocrew`` on either ``PATH`` (``host_pod_job_env``), or ``""``."""
+    return job_env.which("kirocrew", ROOT)
+
+
+#: The options and verbs the job passes the pod driver; an installed one lacking any is
+#: not used.
+UP_OPTIONS = ("--checkout", "--provision", "--json", "--no-token")
+#: What a driver needs more on an attached host: every pod there starts with
+#: ``--sign-in none`` (:data:`CONFINED_SIGN_IN`), so none takes the machine user's own.
+CONFINED_UP_OPTIONS = ("--sign-in",)
+#: The ``pod up --sign-in`` value every pod on an attached host gets: the pod CLI's
+#: signed-out mode, recorded in the pod's env file in the confined data home, which the
+#: boot reads under either runner, so the pod's gateway gets no ``KIRO_API_KEY`` even
+#: when the user manager's environment (a ``systemd --user`` unit's) holds one.
+CONFINED_SIGN_IN = "none"
+POD_VERBS = ("status", "url", "api", "token", "down", "logs", "restart")
+#: The module each pod runner lives in.
+RUNNER_MODULES = {
+    "systemd": "kiro_crew.pod.unit",
+    "launchd": "kiro_crew.pod.launchd",
+    "detached": "kiro_crew.pod.detached",
+}
+#: The runners a sent checkout can carry: a runner joins when its module ships in
+#: ``src/kiro_crew/pod/``. No commit has ``kiro_crew.pod.detached`` yet, so a host that
+#: needs it runs pods only with an installed Kiro Crew that has it.
+CHECKOUT_RUNNERS = ("systemd", "launchd")
+#: Beside a bootstrap's ``kirocrew``: the hash of the ``pyproject.toml`` it installed.
+INSTALLED_MARK = ".kirocrew-installed"
+#: The oldest Python a Kiro Crew install runs on, for the bootstrap.
+BOOTSTRAP_PYTHON = (3, 12)
+#: What a pod driver prints when it cannot do what this host needs.
+INCAPABLE_RE = re.compile(
+    r"unrecognized arguments|invalid choice|No module named ['\"]?kiro_crew|"
+    r"unknown (?:pod )?backend|not supported on this host|Failed to connect to bus|"
+    r"systemd.{0,40}(?:not available|unavailable|not running)",
+    re.IGNORECASE,
+)
+_MODULE_PROBE = (
+    "import importlib.util, sys; "
+    "sys.exit(0 if importlib.util.find_spec(sys.argv[1]) is not None else 1)"
+)
+
+
+def pod_runner() -> str:
+    """The runner a pod on this host needs: ``launchd``, ``systemd`` or ``detached``."""
+    if sys.platform == "darwin":
+        return "launchd"
+    return "systemd" if backend() == "systemd" else "detached"
+
+
+#: The Python a ``kirocrew`` launcher runs (``host_pod_job_env.launcher_python``).
+launcher_python = job_env.launcher_python
+
+
+def able(launcher: str, runner: str) -> str:
+    """``""`` when *launcher* has every option, verb and the *runner* this job needs, else what
+    it lacks. Probed by asking it, never by its version."""
+    up = run([launcher, "pod", "up", "--help"], timeout=60, pod=True)
+    text = (up.stdout or "") + (up.stderr or "")
+    confined = os.environ.get(job_env.CONFINE_ENV) == "1"
+    wanted = UP_OPTIONS + (CONFINED_UP_OPTIONS if confined else ())
+    lacking = [o for o in wanted if o not in text]
+    if lacking:
+        return "no %s on pod up" % ", ".join(lacking)
+    verbs = run([launcher, "pod", "--help"], timeout=60, pod=True)
+    listing = (verbs.stdout or "") + (verbs.stderr or "")
+    lacking = [v for v in POD_VERBS if not re.search(r"\b%s\b" % v, listing)]
+    if lacking:
+        return "no pod %s" % ", ".join(lacking)
+    # Every verb that acts by name runs guarded (:func:`guarded`); the option came to
+    # restart, logs, api, token and url in one build, so one of them stands for all.
+    token = run([launcher, "pod", "token", "--help"], timeout=60, pod=True)
+    if "--expect-checkout" not in (token.stdout or "") + (token.stderr or ""):
+        return "no --expect-checkout on pod token"
+    python = launcher_python(launcher)
+    if not python:
+        return "no Python of its own to look into"
+    found = run([python, "-c", _MODULE_PROBE, RUNNER_MODULES[runner]], timeout=60)
+    if found.returncode != 0:
+        return "no %s runner" % runner
+    return ""
+
+
+def bootstrap_python() -> str:
+    """A Python new enough to install the sent checkout, or ``""``."""
+    names = ["python3"] + ["python3.%d" % m for m in range(20, BOOTSTRAP_PYTHON[1] - 1, -1)]
+    installed = installed_kirocrew()
+    candidates = [path for n in names for path in job_env.which_all(n, ROOT)]
+    if installed:
+        candidates.append(launcher_python(installed))
+    wanted = "import sys; sys.exit(0 if sys.version_info >= (%d, %d) else 1)" % BOOTSTRAP_PYTHON
+    for path in candidates:
+        if path and run([path, "-c", wanted], timeout=30).returncode == 0:
+            return path
+    return ""
+
+
+def choose_driver() -> dict:
+    """Which pod driver this host uses, and why: ``{"driver", "reason", "bin"}``.
+
+    ``installed`` when the host's own ``kirocrew`` is able (:func:`able`); otherwise
+    ``bootstrap``, the sent checkout's own install, when a new enough Python is here;
+    otherwise ``none``.
+    """
+    runner = pod_runner()
+    launcher = installed_kirocrew()
+    if launcher:
+        lack = able(launcher, runner)
+        if not lack:
+            return {
+                "driver": "installed",
+                "reason": "the installed Kiro Crew has the pod verbs and the %s runner" % runner,
+                "bin": launcher,
+            }
+        why = "the installed Kiro Crew has %s" % lack
+    else:
+        why = "no Kiro Crew is installed for this user"
+    if runner not in CHECKOUT_RUNNERS:
+        return {
+            "driver": "none",
+            "reason": why + ", and no sent checkout has the %s runner" % runner,
+            "bin": "",
+        }
+    if bootstrap_python():
+        return {"driver": "bootstrap", "reason": why + "; the sent checkout is used", "bin": ""}
+    return {
+        "driver": "none",
+        "reason": why
+        + ", and there is no Python %d.%d or newer to use the sent checkout" % BOOTSTRAP_PYTHON,
+        "bin": "",
+    }
+
+
+#: What a bootstrap's install mark compares (``host_pod_job_env``).
+_project_hash, _read_mark = job_env.project_hash, job_env.read_mark
+
+
+def bootstrap(tree: str, deadline: float) -> str:
+    """Install the sent checkout into its own ``.venv`` and return its ``kirocrew``.
+
+    The install is editable, so a rebuild's code is the new commit's; it is installed
+    again whenever the commit's ``pyproject.toml`` differs from the one the venv has.
+    """
+    runner = pod_runner()
+    module = RUNNER_MODULES[runner].replace(".", "/") + ".py"
+    if not os.path.isfile(os.path.join(tree, "src", module)):
+        raise JobError(
+            "driver_unsupported", "the commit sent has no %s runner, which this host needs" % runner
+        )
+    venv = os.path.join(tree, ".venv")
+    bin_ = os.path.join(venv, "bin", "kirocrew")
+    mark = os.path.join(venv, INSTALLED_MARK)
+    project = _project_hash(tree)
+    if os.access(bin_, os.X_OK) and project and _read_mark(mark) == project:
+        return bin_
+    venv_python = os.path.join(venv, "bin", "python")
+    if not os.access(venv_python, os.X_OK):
+        python = bootstrap_python()
+        if not python:
+            raise JobError("driver_unsupported", "no Python %d.%d or newer here" % BOOTSTRAP_PYTHON)
+        wait = min(900, left(deadline, "provisioning"))
+        must([python, "-m", "venv", venv], "bootstrap_failed", timeout=wait, pod=True)
+    must(
+        [venv_python, "-m", "pip", "install", "--quiet", "-e", tree],
+        "bootstrap_failed",
+        timeout=min(900, left(deadline, "provisioning")),
+        pod=True,
+    )
+    with open(mark, "w", encoding="utf-8") as fh:
+        fh.write(project)
+    return bin_
+
+
+def pod_bin(name: str) -> str:
+    """The pod driver pod *name* runs with: the one its up chose, else the installed one."""
+    chosen = str(read_state(name).get("driver_bin") or "")
+    if chosen and os.access(chosen, os.X_OK):
+        return chosen
+    return kirocrew()
+
+
+def probe(repo_url: str) -> dict:
+    """What an attach's preflight reads of this host (``host_pod_job_probe``)."""
+    return job_probe.probe(sys.modules[__name__], repo_url)
+
+
 def env() -> dict:
     out = dict(os.environ)
-    out["PATH"] = os.pathsep.join(
-        [os.path.expanduser("~/.local/bin"), "/usr/local/bin", "/usr/bin", "/bin"]
-    )
+    out["PATH"] = job_env.path_value(ROOT)
+    out.update(job_env.handed_env(ROOT))
+    if pod_runner() == "detached":
+        # The pod runs the way its job does: a host whose job may not have a unit (no
+        # lingering, no sudo) must not have the pod CLI pick one on its own.
+        out[BACKEND_ENV] = "detached"
     if backend() == "systemd":
         out["XDG_RUNTIME_DIR"] = "/run/user/%d" % os.getuid()
     out["KIROCREW_POD_REPO"] = os.path.join(ROOT, "repo")
     return out
 
 
-def run(argv: list, *, timeout: float = 600, cwd: str = "") -> "subprocess.CompletedProcess[str]":
+def pod_env() -> dict:
+    """:func:`env` for the pod CLI: on an attached host, every place inside :data:`ROOT`."""
+    return job_env.confined(env(), ROOT, pod_runner())
+
+
+def run(
+    argv: list, *, timeout: float = 600, cwd: str = "", pod: bool = False
+) -> "subprocess.CompletedProcess[str]":
+    """*argv*, bounded; *pod* marks a pod CLI call (and the bootstrap's), run in :func:`pod_env`."""
     try:
         return subprocess.run(
             argv,
@@ -226,7 +432,7 @@ def run(argv: list, *, timeout: float = 600, cwd: str = "") -> "subprocess.Compl
             encoding="utf-8",
             errors="replace",
             timeout=timeout,
-            env=env(),
+            env=pod_env() if pod else env(),
             cwd=cwd or None,
         )
     except subprocess.TimeoutExpired:
@@ -235,8 +441,8 @@ def run(argv: list, *, timeout: float = 600, cwd: str = "") -> "subprocess.Compl
         raise JobError("command_failed", "%s: %s" % (argv[0], exc.strerror or exc)) from None
 
 
-def must(argv: list, code: str, *, timeout: float = 600, cwd: str = "") -> str:
-    done = run(argv, timeout=timeout, cwd=cwd)
+def must(argv: list, code: str, *, timeout: float = 600, cwd: str = "", pod: bool = False) -> str:
+    done = run(argv, timeout=timeout, cwd=cwd, pod=pod)
     if done.returncode != 0:
         raise JobError(code, (done.stderr or done.stdout or "")[-TAIL:], quoted=True)
     return done.stdout
@@ -424,6 +630,10 @@ def ensure_linger() -> None:
     who = run(["id", "-un"], timeout=30).stdout.strip()
     if linger_on(who):
         return
+    if os.environ.get(SUDO_ENV, "") == "no":
+        raise JobError(
+            "no_linger", "lingering is off for %s, and this host's job runs no sudo" % who
+        )
     done = run(["sudo", "-n", "loginctl", "enable-linger", who], timeout=60)
     if done.returncode == 0 and linger_on(who):
         return
@@ -448,6 +658,14 @@ def user_bus() -> None:
 
 
 def systemd_run(name: str, max_secs: int, body: list) -> None:
+    """Start *body* of this file as the user unit *name*.
+
+    The unit gets the user manager's environment, not this login's, so what the job must
+    carry is passed by name: ``PATH``, the login's ``PATH`` (``job_env.handed_env``) and
+    the attach lane's controls (``job_env.unit_controls``). Without the controls a job on
+    an attached host would run its pod unconfined.
+    """
+    handed = ["--setenv=%s=%s" % pair for pair in sorted(job_env.handed_env(ROOT).items())]
     must(
         [
             "systemd-run",
@@ -456,6 +674,8 @@ def systemd_run(name: str, max_secs: int, body: list) -> None:
             "-p",
             "RuntimeMaxSec=%d" % max_secs,
             "--setenv=PATH=" + env()["PATH"],
+            *handed,
+            *job_env.unit_controls(),
             sys.executable,
             os.path.abspath(__file__),
             *body,
@@ -468,12 +688,31 @@ def systemd_run(name: str, max_secs: int, body: list) -> None:
 # ── the runner: a systemd user unit, or a detached process ──
 
 
+#: Set by the attach lane's transport: this host's job never runs ``sudo``, so it uses a
+#: systemd unit only when lingering is already on, and the detached runner otherwise.
+SUDO_ENV = "KCHP_SUDO"
+
+
+#: Whether lingering is on for this user (``host_pod_job_env.linger_now``).
+_linger_now = job_env.linger_now
+
+_DECIDED: dict = {}
+
+
 def backend() -> str:
     """``systemd`` on a host booted with it, else ``detached``; :data:`BACKEND_ENV` forces one."""
     forced = os.environ.get(BACKEND_ENV, "").strip().lower()
     if forced in ("systemd", "detached"):
         return forced
-    return "systemd" if os.path.isdir(SYSTEMD_MARK) else "detached"
+    if not os.path.isdir(SYSTEMD_MARK):
+        return "detached"
+    if os.environ.get(SUDO_ENV, "") != "no":
+        return "systemd"
+    # No sudo here: a unit only where lingering is already on, read once per process.
+    key = (SYSTEMD_MARK, os.environ.get(SUDO_ENV, ""))
+    if key not in _DECIDED:
+        _DECIDED[key] = "systemd" if _linger_now() else "detached"
+    return _DECIDED[key]
 
 
 def prepare() -> None:
@@ -792,7 +1031,7 @@ def own_run(
     bin_: str, verb: str, name: str, *rest: str, timeout: float = 120
 ) -> "subprocess.CompletedProcess[str]":
     """:func:`guarded` run; its refusal raises :class:`NotOwnPod`."""
-    done = run(guarded(bin_, verb, name, *rest), timeout=timeout)
+    done = run(guarded(bin_, verb, name, *rest), timeout=timeout, pod=True)
     if done.returncode != 0:
         doc = last_document(done.stdout)
         if doc.get("refused") == "expect_checkout":
@@ -815,7 +1054,7 @@ def already_running(name: str, commit: str) -> dict:
     if state.get("phase") != "up" or state.get("commit") != commit or unit_active(name):
         return {}
     try:
-        pod = own_pod(kirocrew(), name)
+        pod = own_pod(pod_bin(name), name)
     except JobError:
         return {}
     return pod if pod.get("status") == "up" else {}
@@ -1199,12 +1438,12 @@ def run_job(args: list) -> dict:
     try:
         bundle = receive(name, int(port), int(size), digest) if mode == "bundle" else ""
         if os.path.isdir(os.path.join(ROOT, "wt", name)):
-            # A rebuild: this job's own pod stops first, and its checkout changes only once
-            # it reported stopped. A first up stops nothing: a pod of that name the owner
-            # runs is the owner's, and `pod up` refuses a checkout it does not pin. A
-            # worktree a failed first up left proves nothing: `stop_own` acts only on the
-            # pod pinned to it.
-            stop_own(kirocrew(), name)
+            # A rebuild: this job's own pod stops first, with the driver its up chose, and
+            # its checkout changes only once it reported stopped. A first up stops nothing:
+            # a pod of that name the owner runs is the owner's, and `pod up` refuses a
+            # checkout it does not pin. A worktree a failed first up left proves nothing:
+            # `stop_own` acts only on the pod pinned to it.
+            stop_own(pod_bin(name), name)
         write_state(name, phase="fetching")
         deadline = time.monotonic() + PHASE_SECS["fetching"]
         # One lock for both: another pod's fetch cannot point the shared clone's origin,
@@ -1213,36 +1452,60 @@ def run_job(args: list) -> dict:
             repo = fetch(repo_url, commit, bundle, deadline, branch, name)
             tree = checkout(repo, name, commit, deadline)
         write_state(name, phase="provisioning")
-        out = must(
-            [
-                kirocrew(),
-                "pod",
-                "up",
-                name,
-                "--checkout",
-                tree,
-                "--provision",
-                "--json",
-                "--no-token",
-            ],
-            "pod_up_failed",
-            timeout=PHASE_SECS["provisioning"],
-            cwd=tree,
-        )
+        out = up_pod(name, tree, time.monotonic() + PHASE_SECS["provisioning"])
         handle = last_document(out)
         handle.pop("token", None)
-        write_state(name, phase="up", pod=handle)
+        write_state(name, phase="up", pod=handle, boot_id=boot_id())
         return {"phase": "up"}
     except JobError as exc:
         write_state(name, phase="failed", error="%s: %s" % (exc.code, exc.detail)[-TAIL:])
         raise
 
 
+def up_pod(name: str, tree: str, deadline: float) -> str:
+    """``pod up`` with the driver this host can use; the installed one falls back once.
+
+    An installed driver that fails in a way that names a missing option or runner
+    (:data:`INCAPABLE_RE`) is replaced by the sent checkout's own install, and the state
+    says so. On an attached host every ``pod up`` passes ``--sign-in`` with
+    :data:`CONFINED_SIGN_IN`: a pod there never signs in with the machine user's own
+    sign-in, and a driver whose ``pod up`` lacks the option refuses rather than boots.
+    """
+    choice = choose_driver()
+    if choice["driver"] == "none":
+        raise JobError("driver_unsupported", choice["reason"])
+    bin_ = choice["bin"] if choice["driver"] == "installed" else bootstrap(tree, deadline)
+    write_state(name, driver=choice["driver"], driver_reason=choice["reason"], driver_bin=bin_)
+    argv = ["pod", "up", name, "--checkout", tree, "--provision", "--json", "--no-token"]
+    if os.environ.get(job_env.CONFINE_ENV) == "1":
+        argv += ["--sign-in", CONFINED_SIGN_IN]
+    done = run([bin_, *argv], timeout=left(deadline, "provisioning"), cwd=tree, pod=True)
+    if done.returncode == 0:
+        return done.stdout
+    text = (done.stderr or "") + (done.stdout or "")
+    incapable = INCAPABLE_RE.search(text)
+    if choice["driver"] == "installed" and incapable:
+        reason = (
+            "the installed Kiro Crew could not run this pod (%s); the sent checkout is used"
+            % incapable.group(0)
+        )
+        bin_ = bootstrap(tree, deadline)
+        write_state(name, driver="bootstrap", driver_reason=reason, driver_bin=bin_)
+        return must(
+            [bin_, *argv],
+            "pod_up_failed",
+            timeout=left(deadline, "provisioning"),
+            cwd=tree,
+            pod=True,
+        )
+    raise JobError("pod_up_failed", text[-TAIL:], quoted=True)
+
+
 # ── reads and the pod's own verbs ──
 
 
 def pod_json(argv: list, code: str, timeout: float = 120) -> dict:
-    done = run(argv, timeout=timeout)
+    done = run(argv, timeout=timeout, pod=True)
     value = last_document(done.stdout)
     if not value and done.returncode != 0:
         raise JobError(code, (done.stderr or done.stdout or "")[-TAIL:], quoted=True)
@@ -1320,15 +1583,20 @@ def _judge_ended(
     return read_state(name), False
 
 
+#: This boot's id (``host_pod_job_probe.boot_id``).
+boot_id = job_probe.boot_id
+
+
 def status(name: str) -> dict:
     state, alive = liveness(name, read_state(name))
     pod: dict = {}
     if state.get("phase") == "up" or os.path.isdir(os.path.join(ROOT, "wt", name)):
         try:
-            pod = own_pod(kirocrew(), name)
+            pod = own_pod(pod_bin(name), name)
         except JobError:
             # Unreadable, or another checkout's pod of that name: nothing of it is told.
             pod = {}
+    state = job_probe.gone_since_up(sys.modules[__name__], name, state, pod)
     return {
         "phase": state.get("phase", ""),
         "commit": state.get("commit", ""),
@@ -1344,7 +1612,7 @@ def status(name: str) -> dict:
 def restart(name: str) -> dict:
     """Restart the pod, then wait for health 200 as ``up`` does."""
     prepare()
-    bin_ = kirocrew()
+    bin_ = pod_bin(name)
     handle = own_json(bin_, "restart", name, "--json", code="restart_failed", timeout=300)
     seen: dict = {}
     deadline = time.monotonic() + HEALTH_WAIT_SECS
@@ -1366,7 +1634,7 @@ def logs(name: str, lines: int) -> dict:
     """The pod's own log and the job's, each its newest lines."""
     if not 1 <= lines <= 500:
         raise JobError("invalid_argument", "lines")
-    bin_ = kirocrew()
+    bin_ = pod_bin(name)
     job_lines = job_log(name, lines)[-6000:]
     try:
         doc = own_json(bin_, "logs", name, "-n", str(lines), "--json", code="logs_failed")
@@ -1389,7 +1657,7 @@ def api(name: str, method: str, path: str) -> dict:
         raise JobError("write_not_allowed", "method")
     check(PATH_RE, path, "path")
     # GET for either read: a handler a GET route serves may take HEAD as its write.
-    answer = own_json(kirocrew(), "api", name, "GET", path, code="api_failed", timeout=90)
+    answer = own_json(pod_bin(name), "api", name, "GET", path, code="api_failed", timeout=90)
     body = answer.get("body")
     # A HEAD keeps its status and drops its body here, before the size check.
     text = (
@@ -1417,7 +1685,7 @@ def stop_own(bin_: str, name: str, *, explicit: bool = False) -> dict:
     caller keeps the checkout, the state and the name.
     """
     tree = os.path.join(ROOT, "wt", name)
-    done = run(guarded(bin_, "down", name, "--json"), timeout=300)
+    done = run(guarded(bin_, "down", name, "--json"), timeout=300, pod=True)
     result = last_document(done.stdout)
     if done.returncode == 0 and result.get("outcome") in ("stopped", "reclaimed"):
         # A nonzero exit is no stop, whatever the document says.
@@ -1467,7 +1735,7 @@ def _down(name: str) -> dict:
     # checkout is stopped, not left running while its name is released. Only a host with
     # no worktree and no pod CLI at all has nothing of this job's that could run.
     try:
-        bin_ = kirocrew()
+        bin_ = pod_bin(name)
     except JobError:
         if os.path.isdir(tree):
             raise
@@ -1635,7 +1903,7 @@ def serve(name: str, port: int, digest: str, *asked: str) -> dict:
                     return {"handed": True}
                 # Minted only now, for the caller that proved it, and never printed; and
                 # only for this job's own pod, never another checkout's of that name.
-                minted = own_run(kirocrew(), "token", name, "--ttl", TOKEN_TTL)
+                minted = own_run(pod_bin(name), "token", name, "--ttl", TOKEN_TTL)
                 if minted.returncode != 0:
                     raise JobError("token_failed", (minted.stderr or "")[-TAIL:], quoted=True)
                 out = minted.stdout
@@ -1656,6 +1924,8 @@ def serve(name: str, port: int, digest: str, *asked: str) -> dict:
 def dispatch(verb: str, args: list) -> dict:
     if verb == "start":
         return start(args)
+    if verb == "probe":
+        return probe(args[0] if args else "")
     if verb == "run":
         return run_job(args)
     name = check(NAME_RE, args[0] if args else "", "name")
@@ -1670,7 +1940,7 @@ def dispatch(verb: str, args: list) -> dict:
     if verb == "api":
         return api(name, args[1], args[2])
     if verb == "url":
-        doc = own_json(kirocrew(), "url", name, "--json", code="url_failed")
+        doc = own_json(pod_bin(name), "url", name, "--json", code="url_failed")
         return {"port": int(doc.get("port") or 0), "status": str(doc.get("status") or "")}
     if verb == "handout":
         return handout(name, args[1], args[2])
