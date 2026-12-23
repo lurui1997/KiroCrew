@@ -129,10 +129,15 @@ in TypeScript, `stream_events(crew, chat=chat_id, since=seq)` in Python, and
 server cannot continue from raises `CrewApiError` with status `410` and code
 `resync_required`. All three refuse `conversation` and `chat` together before sending.
 
+A machine owner's client that answers waiting questions reads the whole list, in one request, every 20 to 30
+seconds; each language's README has the example ([TypeScript](typescript/README.md#waiting-questions),
+[Python](../kirocrew-client-py/README.md#waiting-questions), [Rust](rust/README.md#waiting-questions)).
+
 ## Names
 
 Each operation's function name is a verb and a noun (snake case in Python, `list_models`), set in `tools/operation_names.json`. The
 verbs are `list`, `get`, `create`, `update`, `delete`, `decide` (answer a waiting request),
+`answer` (answer a waiting question, `answer_owner_question`),
 `revoke`, `cancel` (stop a running turn) and `resume` (`POST /v1/crew/owner/grants/{grant_id}/resume`,
 which sets a paused or throttled grant's `status` back to `active`). Owner operations put `Owner` before the
 noun. `build_spec.py` refuses a name outside this rule and an operation with no name.
