@@ -771,12 +771,15 @@ class TestSandboxedSeams:
                     return "", None
                 raise subprocess.TimeoutExpired("uv", timeout)
 
-            def kill(self):
-                self.killed = True
+        def _kill_tree(proc):
+            proc.killed = True
 
+        monkeypatch.setattr(lr.platform_compat, "kill_popen_tree", _kill_tree)
         monkeypatch.setattr(lr, "RUN_POLL_SECS", 0.01)
 
         def _run(argv, **kw):
+            # The tree kill reaches uv under the sandbox launcher through their own group.
+            assert kw["start_new_session"] is lr.platform_compat.IS_POSIX
             return _P()
 
         monkeypatch.setattr(lr, "popen_limited", _run)

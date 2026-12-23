@@ -724,6 +724,8 @@ def _sandboxed_run(
                 stdin=subprocess.DEVNULL,
                 stdout=subprocess.PIPE,
                 stderr=subprocess.STDOUT,
+                # Its own group, which :func:`_kill_and_reap` ends as a whole.
+                start_new_session=platform_compat.IS_POSIX,
                 **UTF8_TEXT,
             )
         except (OSError, subprocess.SubprocessError) as exc:
@@ -745,7 +747,12 @@ def _sandboxed_run(
 
 
 def _kill_and_reap(proc: "subprocess.Popen[str]") -> None:
-    proc.kill()
+    """Kill the installer and everything under it, then reap it.
+
+    On Linux *proc* is the sandbox launcher, which forks the installer and waits
+    for it: a kill of the handle alone would leave the installer running.
+    """
+    platform_compat.kill_popen_tree(proc)
     try:
         proc.communicate(timeout=STOP_GRACE_SECS)
     except subprocess.TimeoutExpired:
