@@ -102,6 +102,91 @@ def test_probe_host_reads_the_windows_install_roots(tmp_path: Path) -> None:
     assert facts.chrome_profile == tmp_path / "local/Google/Chrome/User Data"
 
 
+@pytest.mark.parametrize(
+    ("binary", "env", "dirs", "expected"),
+    [
+        ("google-chrome", {}, ["home/.config/google-chrome"], "home/.config/google-chrome"),
+        (
+            "google-chrome",
+            {"XDG_CONFIG_HOME": "xdg"},
+            ["home/.config/google-chrome", "xdg/google-chrome"],
+            "xdg/google-chrome",
+        ),
+        (
+            "google-chrome-stable",
+            {"CHROME_CONFIG_HOME": "cch", "XDG_CONFIG_HOME": "xdg"},
+            ["xdg/google-chrome", "cch/google-chrome"],
+            "cch/google-chrome",
+        ),
+        (
+            "google-chrome",
+            {"XDG_CONFIG_HOME": "xdg"},
+            ["home/.config/google-chrome"],
+            "home/.config/google-chrome",
+        ),
+        (
+            "chromium",
+            {},
+            ["home/.config/google-chrome", "home/.config/chromium"],
+            "home/.config/chromium",
+        ),
+        (
+            "chromium-browser",
+            {"XDG_CONFIG_HOME": "xdg"},
+            ["xdg/google-chrome", "xdg/chromium"],
+            "xdg/chromium",
+        ),
+        ("chromium", {}, ["home/.config/google-chrome"], None),
+        ("google-chrome", {}, ["home/.config/chromium"], None),
+    ],
+    ids=[
+        "default",
+        "xdg",
+        "chrome-config-home-first",
+        "variable-only-in-the-gateway",
+        "chromium-beside-leftover-chrome",
+        "chromium-under-xdg",
+        "chromium-never-takes-chromes",
+        "chrome-never-takes-chromiums",
+    ],
+)
+def test_linux_reads_the_profile_the_found_browser_uses(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    binary: str,
+    env: dict[str, str],
+    dirs: list[str],
+    expected: str | None,
+) -> None:
+    exe = tmp_path / "bin" / binary
+    monkeypatch.setattr(discover, "_SYSTEM_ROOT", tmp_path / "root")
+    monkeypatch.setattr(discover.shutil, "which", lambda n: str(exe) if n == binary else None)
+    for rel in dirs:
+        (tmp_path / rel).mkdir(parents=True)
+    facts = discover.probe_host(
+        "linux",
+        home=tmp_path / "home",
+        env={"DISPLAY": ":0", **{name: str(tmp_path / rel) for name, rel in env.items()}},
+    )
+    assert facts.chrome == exe
+    assert facts.chrome_profile == (tmp_path / expected if expected else None)
+    assert _choose(None, "linux", facts).user_data_dir == facts.chrome_profile
+
+
+@pytest.mark.parametrize("value", ["", "relative/config"])
+def test_linux_ignores_a_config_variable_that_is_not_an_absolute_path(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, value: str
+) -> None:
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setattr(discover, "_SYSTEM_ROOT", tmp_path / "root")
+    (tmp_path / "relative/config/google-chrome").mkdir(parents=True)
+    profile = tmp_path / "home/.config/google-chrome"
+    profile.mkdir(parents=True)
+    monkeypatch.setattr(discover.shutil, "which", lambda _name: None)
+    env = {"CHROME_CONFIG_HOME": value, "XDG_CONFIG_HOME": value}
+    assert discover.probe_host("linux", home=tmp_path / "home", env=env).chrome_profile == profile
+
+
 def test_the_choice_values_match_the_settings_contract() -> None:
     assert discover.CHOICES == ("auto", "user_chrome", "kiro_chromium", "headless")
 
