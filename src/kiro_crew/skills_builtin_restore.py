@@ -17,6 +17,7 @@ from __future__ import annotations
 import logging
 import os
 
+from kiro_crew import platform_compat
 from kiro_crew.config.loader import config_dir
 from kiro_crew.platform_compat import ensure_owner_rwx_dirs, rmtree_force
 from kiro_crew.skills_builtin_sync import _ensure_builtin_skills
@@ -59,6 +60,9 @@ def restore_builtin(self, name: str) -> bool:
         if (deploy_skills_dir / name).is_dir() and self._dir.resolve() == (
             config_dir() / "skills"
         ).resolve():
+            # On Windows it installs a whole folder or none and removes its own
+            # leftovers, so a folder here after a failure is another writer's.
+            created_here = created_here and not platform_compat.IS_WINDOWS
             _register_core_skills(only=name)
         # The builtin sync logs a failed copy and goes on to the next skill,
         # so a sync that returns is no proof the skill came back.

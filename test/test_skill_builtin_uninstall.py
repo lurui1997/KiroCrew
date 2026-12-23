@@ -358,6 +358,38 @@ def test_restore_reinstalls_only_the_named_deploy_skill_into_the_home_skills_dir
     assert loader.uninstalled_builtins() == []
 
 
+def test_a_failed_windows_restore_keeps_a_folder_that_took_the_name_during_it(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The Windows deploy install leaves no partial copy, so the folder is another writer's."""
+    from kiro_crew import deploy, platform_compat
+
+    src = tmp_path / "deploy-src"
+    _make_skill(src, "deploy-x", "deploy X")
+    home = tmp_path / "home"
+    base = home / "skills"
+    base.mkdir(parents=True)
+    monkeypatch.setattr(deploy, "_SKILLS_DIR", src)
+    monkeypatch.setattr(skills_mod, "config_dir", lambda: home)
+    monkeypatch.setattr(skills_mod, "_BUILTIN_SKILLS_DIR", tmp_path / "no-builtins")
+    monkeypatch.setattr(skills_mod, "_project_skills_dir", lambda: None)
+    monkeypatch.setattr(skills_mod, "_packaged_skill_names", lambda: frozenset({"deploy-x"}))
+    monkeypatch.setattr(platform_compat, "IS_WINDOWS", True)
+    loader = SkillsLoader(skills_path=base, install_builtins=False)
+    skills_uninstalled.mark_uninstalled(base, "deploy-x")
+
+    def _disk_full(only: str | None = None) -> None:
+        _make_skill(base, "deploy-x", "the user's own")
+        raise OSError("disk full")
+
+    monkeypatch.setattr(deploy, "_register_core_skills", _disk_full)
+    with pytest.raises(OSError, match="disk full"):
+        loader.restore_builtin("deploy-x")
+
+    assert "the user's own" in (base / "deploy-x" / "SKILL.md").read_text(encoding="utf-8")
+    assert loader.uninstalled_builtins() == ["deploy-x"]
+
+
 class _Request:
     """Owner-identity request stand-in with a JSON body (see test_skill_write_guard)."""
 
