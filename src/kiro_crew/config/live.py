@@ -73,7 +73,7 @@ from collections.abc import Awaitable, Callable, Iterator, Mapping
 from dataclasses import dataclass, field, fields, replace
 from typing import TYPE_CHECKING, Any, Iterable
 
-from kiro_crew.config.resolution import DEGRADED_WHOLE_CONFIG
+from kiro_crew.config.resolution import DEGRADED_WHOLE_CONFIG, ConfigNotUtf8Error
 
 if TYPE_CHECKING:  # pragma: no cover - import cycle with the loader at runtime
     from kiro_crew.config.loader import KiroCrewConfig
@@ -1517,6 +1517,8 @@ def _tear_reason(path: Any, error: Exception) -> str:
         from kiro_crew.config.syntax_report import position_sentence
 
         return position_sentence(path, error.lineno, error.colno, error.msg)
+    if isinstance(error, ConfigNotUtf8Error):
+        return str(error)
     return f"{path} could not be read ({type(error).__name__})."
 
 
