@@ -6790,7 +6790,10 @@ uses is Pillow, for the JPEG).
   falls back to one that moves the pointer or focus.
 - **Keys** (`x11_input.send_chord`, `type_chars`). Every key and typed character
   is looked up in the server's own keyboard map, levels 1 and 2 of the active
-  group, and the map is never changed. A named key is the keysym of its name
+  group, and the map is never changed. Layouts list Cyrillic, Greek, Czech and
+  other letters by legacy keysyms (`Cyrillic_ef`), so the lookup reads each as the
+  Unicode keysym of its character (`x11_input._LEGACY_KEYSYMS`) and finds the
+  letter under either number. A named key is the keysym of its name
   (`x11_input.KEYSYMS`), so `slash` on a German layout is Shift+7. A shifted glyph
   (one of `keymap.SHIFTED_CHARS`, or an uppercase letter) is pressed as the live
   layout types it: `parse_spec` folds `@` into Shift and the US `2`, which types
