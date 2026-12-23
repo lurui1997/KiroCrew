@@ -100,9 +100,11 @@ const ROW_GESTURE_GUARDS = {
  *  `stopRowGestures` is for a mark inside a row that acts on presses (the
  *  Sessions row): it applies `ROW_GESTURE_GUARDS` at the bolt. Off, as in the
  *  composer, every press bubbles, so pressing the bolt closes an open attach
- *  menu or filtered dropdown like a press anywhere else outside it. */
-function ReadOnlyBoltMark({ label, testId, size, className, motionProps, placement, quietAncestorTitle = false, expandTouchTarget = true, stopRowGestures = false }: {
+ *  menu or filtered dropdown like a press anywhere else outside it. `text` is
+ *  drawn after the bolt; the label must say what it means. */
+function ReadOnlyBoltMark({ label, text, testId, size, className, motionProps, placement, quietAncestorTitle = false, expandTouchTarget = true, stopRowGestures = false }: {
   label: string
+  text?: string
   testId: string
   size: number
   className: string
@@ -129,6 +131,7 @@ function ReadOnlyBoltMark({ label, testId, size, className, motionProps, placeme
         className={`${expandTouchTarget ? 'mc-touch-hit ' : ''}shrink-0 cursor-default select-none focus-visible:outline-2 focus-visible:outline-accent ${className}`}
       >
         <Zap size={size} aria-hidden="true" className="shrink-0 conductor-mode-accent" />
+        {text && <span className="whitespace-nowrap">{text}</span>}
       </motion.button>
       <InstantTip tip={tip} tipId={tipId} className="w-max max-w-[20rem] break-words">{label}</InstantTip>
     </>
@@ -150,6 +153,24 @@ export function ConductorModeTitleMark() {
       className="inline-grid h-3 w-3 place-items-center p-0 bg-transparent border-none focus-visible:-outline-offset-2"
       placement="below"
       quietAncestorTitle
+      expandTouchTarget={false}
+      stopRowGestures
+    />
+  )
+}
+
+/** A folder row's "+N not listed" pill: workers filed there that are on their conductor's
+ *  Board, not in the folder's list. `label` names the conductors; the pill holds no title,
+ *  so it is short enough never to be cut. */
+export function WorkersElsewhereMark({ text, label }: { text: string; label: string }) {
+  return (
+    <ReadOnlyBoltMark
+      label={label}
+      text={text}
+      testId="folder-workers-mark"
+      size={10}
+      className="inline-flex items-center gap-0.5 rounded-full border-none bg-accent/10 px-1.5 py-0 text-[11px] text-text"
+      placement="below"
       expandTouchTarget={false}
       stopRowGestures
     />
