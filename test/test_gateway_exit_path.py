@@ -33,9 +33,12 @@ from slack_gateway_helpers import _HungUpTerminal
 
 from kiro_crew import cli as cli_mod
 from kiro_crew import eventlog_hooks
+from kiro_crew import gateway_shutdown_budget as budget
+from kiro_crew import pre_exec_stops
 from kiro_crew import session as session_mod
 from kiro_crew import skill_usage
 from kiro_crew.crew_log import emit as crew_log_emit
+from kiro_crew.instances import ssh_tunnel_manager_child as tunnel
 from kiro_crew.slack import gateway as gw
 from kiro_crew.testing.wait import FALLBACK_TIMEOUT_SECS, async_wait_until
 from kiro_crew.tracing import provider as tracing_provider
@@ -843,8 +846,11 @@ async def test_the_exit_path_stops_app_backends_a_timed_out_shutdown_never_reach
     adopted = backend.AppProcess(app_name="adopted-app", proc=None, port=4242, adopted_pids=[123])
     monkeypatch.setattr(backend, "_processes", {"spawned-app": spawned, "adopted-app": adopted})
 
-    def _stop(name: str) -> bool:
+    kill_deadlines: list[float] = []
+
+    def _stop(name: str, *, _kill_by: float) -> bool:
         order.append(f"stop {name}")
+        kill_deadlines.append(_kill_by)
         return True
 
     monkeypatch.setattr(hooks_integration, "stop_app_backend", _stop)
@@ -854,6 +860,8 @@ async def test_the_exit_path_stops_app_backends_a_timed_out_shutdown_never_reach
     await orch._shutdown_and_exit()
 
     assert order == ["stop spawned-app", "exit"]
+    # A late stop still reaches its SIGKILL before the exit stops waiting for it.
+    assert kill_deadlines == [orch._exit_started + budget.EXIT_BACKEND_KILL_SECS]
 
 
 @pytest.mark.parametrize("stdout", ["writable", "hung-up"])
@@ -1001,6 +1009,126 @@ def _graceful_exit_seams(monkeypatch: pytest.MonkeyPatch) -> _NoExitOs:
     return no_exit
 
 
+def test_the_exit_phases_end_in_order_inside_the_stop_timeout() -> None:
+    ends = [
+        budget.GRACEFUL_SHUTDOWN_SECS,
+        budget.EXIT_BACKEND_KILL_SECS,
+        budget.EXIT_CHILDREN_END_SECS,
+        budget.EXIT_WRITES_END_SECS,
+        budget.EXIT_AUDIT_END_SECS,
+        budget.EXIT_LOG_END_SECS,
+        budget.TOTAL_SHUTDOWN_BUDGET_SECS,
+    ]
+    assert ends == sorted(set(ends)), ends
+    waits = tunnel._TERMINATE_WAIT_SECS + tunnel._EXITED_SETTLE_SECS  # before its SIGKILL
+    assert budget.EXIT_CHILDREN_END_SECS - budget.GRACEFUL_SHUTDOWN_SECS > waits
+
+
+async def _never_ends(**_kw: Any) -> None:
+    await asyncio.Event().wait()
+
+
+@pytest.mark.parametrize(
+    "held, end, step",
+    [
+        ("child stop", "EXIT_CHILDREN_END_SECS", "supervised_children"),
+        ("writes", "EXIT_WRITES_END_SECS", "queued_writes"),
+        ("audit", "EXIT_AUDIT_END_SECS", "audit_flush"),
+        ("log", "EXIT_AUDIT_END_SECS", "log_flush"),
+    ],
+)
+@pytest.mark.asyncio
+async def test_a_held_exit_step_cannot_keep_the_exit_from_the_log_tails(
+    monkeypatch, seams, caplog, held: str, end: str, step: str
+) -> None:
+    """The service manager SIGKILLs a stop that outlasts its timeout, so a step that
+    never ends is left at its phase's end and the audit and log tails are still saved."""
+    no_exit = _graceful_exit_seams(monkeypatch)
+    monkeypatch.setattr(budget, end, 0)
+    if held == "child stop":
+        monkeypatch.setattr(pre_exec_stops, "_stops", {"held": _never_ends})
+    elif held == "writes":
+        monkeypatch.setattr(pre_exec_stops, "drain_queued_writes", _never_ends)
+    elif held == "log":
+        monkeypatch.setattr(cli_mod, "flush_log_queue_before_exec", _never_ends)
+    else:
+        gw.flush_audit_queue_before_hard_exit.side_effect = _never_ends
+    # The drain stops the log listener, so the warning has to be queued before it.
+    at_drain: list[str] = []
+    cli_mod.drain_log_queue_before_hard_exit.side_effect = lambda: at_drain.append(caplog.text)
+
+    with caplog.at_level(logging.WARNING, logger="kiro_crew.slack.gateway"):
+        await asyncio.wait_for(_bare_orchestrator()._shutdown_and_exit(), FALLBACK_TIMEOUT_SECS)
+
+    (line,) = [r.getMessage() for r in caplog.records if r.name == gw.logger.name]
+    assert line.startswith("exit steps still running") and step in line
+    assert line in at_drain[0]
+    gw.flush_audit_queue_before_hard_exit.assert_called_once_with()
+    cli_mod.drain_log_queue_before_hard_exit.assert_awaited_once_with()
+    no_exit._exit.assert_called_once_with(0)
+
+
+@pytest.mark.asyncio
+async def test_time_startup_spent_after_sigterm_counts_against_the_exit_phases(
+    monkeypatch, seams, caplog
+) -> None:
+    """The service manager counts from its SIGTERM, but startup can still be waiting on
+    something when it lands: the exit then has only what is left of that clock."""
+    no_exit = _graceful_exit_seams(monkeypatch)
+    monkeypatch.setattr(gw, "shutdown_event", threading.Event())
+    orch = _bare_orchestrator()
+    orch._shutdown = _never_ends
+    monkeypatch.setattr(pre_exec_stops, "_stops", {"held": _never_ends})
+    _install(monkeypatch, orch)[signal.SIGTERM]()
+    # Startup returned only once the child stops' phase was over.
+    orch._exit_started -= budget.EXIT_CHILDREN_END_SECS
+    graceful_bound = MagicMock(wraps=asyncio.timeout_at)
+    monkeypatch.setattr(asyncio, "timeout_at", graceful_bound)
+
+    with caplog.at_level(logging.WARNING, logger="kiro_crew.slack.gateway"):
+        await orch._shutdown_and_exit()
+
+    graceful_bound.assert_any_call(orch._exit_started + budget.GRACEFUL_SHUTDOWN_SECS)
+    assert "Graceful shutdown timed out" in caplog.text
+    assert "supervised_children" in caplog.text
+    cli_mod.drain_log_queue_before_hard_exit.assert_awaited_once_with()
+    no_exit._exit.assert_called_once_with(0)
+
+
+@pytest.mark.asyncio
+async def test_the_exit_path_stops_backends_and_supervised_children_side_by_side(
+    monkeypatch, seams, caplog
+) -> None:
+    """Each can spend a 5 s SIGTERM wait, and two in a row outlast the stop timeout.
+    Each stop here returns only once the other has started."""
+    from kiro_crew.apps import hooks_integration
+
+    no_exit = _graceful_exit_seams(monkeypatch)
+    backends, children = asyncio.Event(), asyncio.Event()
+    finished: list[str] = []
+
+    async def _stop_backends(kill_by: float) -> None:
+        backends.set()
+        await children.wait()
+        finished.append("backends")
+
+    async def _stop_children() -> None:
+        children.set()
+        await backends.wait()
+        finished.append("children")
+
+    monkeypatch.setattr(hooks_integration, "stop_spawned_backends_at_exit", _stop_backends)
+    monkeypatch.setattr(pre_exec_stops, "_stops", {"children": _stop_children})
+    seams.cleanup.side_effect = OSError("pid file unreadable")
+
+    with caplog.at_level(logging.WARNING, logger="kiro_crew.slack.gateway"):
+        await asyncio.wait_for(_bare_orchestrator()._shutdown_and_exit(), FALLBACK_TIMEOUT_SECS)
+
+    assert sorted(finished) == ["backends", "children"]
+    assert "exit step session_reap failed" in caplog.text  # and the exit went on
+    no_exit._exit.assert_called_once_with(0)
+
+
 @pytest.mark.asyncio
 async def test_a_claimed_force_exit_parks_the_graceful_exit_before_its_drains(
     monkeypatch, seams
@@ -1093,14 +1221,25 @@ async def test_the_exit_path_marks_the_clean_exit_last_before_its_hard_exit(
     no_exit = _graceful_exit_seams(monkeypatch)
     no_exit._exit.side_effect = lambda _code: order.append("exit")
     cli_mod.drain_log_queue_before_hard_exit.side_effect = lambda: order.append("log drain")
-    monkeypatch.setattr(crash_dump_store, "record_clean_exit", lambda *_: order.append("marked"))
+    marked = AsyncMock(side_effect=lambda: order.append("marked"))
+    monkeypatch.setattr(crash_dump_store, "mark_clean_exit", marked)
     orch = _bare_orchestrator()
     orch._shutdown = AsyncMock(side_effect=lambda: order.append("shutdown"))
+    # A signal ready at each claim check: the one before the drain must not beat it.
+    signal_ready = functools.partial(asyncio.get_running_loop().call_soon, order.append, "signal")
+    orch._park_if_force_exit_claimed = AsyncMock(side_effect=signal_ready)
+
+    async def _slow_audit() -> None:
+        await async_wait_until(lambda: "flushed" in order, describe=lambda: f"{order}")
+        order.append("audit saved")
+
+    gw.flush_audit_queue_before_hard_exit.side_effect = _slow_audit
+    log_flush = AsyncMock(side_effect=lambda: order.append("flushed"))
+    monkeypatch.setattr(cli_mod, "flush_log_queue_before_exec", log_flush)
 
     await orch._shutdown_and_exit()
 
-    assert order[0] == "shutdown"
-    assert order[-3:] == ["log drain", "marked", "exit"]
+    assert order == ["shutdown", "signal", "flushed", "audit saved", "log drain", "marked", "exit"]
 
 
 @pytest.mark.asyncio

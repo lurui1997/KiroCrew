@@ -147,6 +147,7 @@ def _drain_exited_root_tree(
     proc: subprocess.Popen,
     root_start_time: str | None,
     spawn_instance: str | None,
+    kill_by: float = float("inf"),
 ) -> bool | None:
     """Terminate whatever a launcher that has already exited left behind. Never raises.
 
@@ -259,7 +260,7 @@ def _drain_exited_root_tree(
                 len(vouched),
                 proc.pid,
             )
-        deadline = time.monotonic() + _REAP_SIGTERM_GRACE
+        deadline = min(time.monotonic() + _REAP_SIGTERM_GRACE, kill_by)
         while any(_facade()._pid_alive(m) for m in signalled) and time.monotonic() < deadline:
             time.sleep(_REAP_POLL_INTERVAL)
         # Final census AND escalation in one reading. ``expected`` keeps the SIGKILL
@@ -349,8 +350,12 @@ def stop_app_backend(
     *,
     _expected: AppProcess | None = None,
     _retry_if_serving: str | None = None,
+    _kill_by: float = float("inf"),
 ) -> bool:
     """Stop an app's backend process.
+
+    ``_kill_by`` (``time.monotonic``) cuts the wait between a spawned backend's
+    SIGTERM and its SIGKILL, for a caller whose process is about to exit.
 
     ``_retry_if_serving`` is a health path, and passing one asks for the stricter
     reading of ONE ambiguous case: an adopted backend none of whose recorded PIDs
@@ -403,7 +408,7 @@ def stop_app_backend(
         except (ProcessLookupError, OSError):
             pass
         try:
-            ap.proc.wait(timeout=5)
+            ap.proc.wait(timeout=min(5, max(0.0, _kill_by - time.monotonic())))
         except subprocess.TimeoutExpired:
             # The audit row records what the kill call did, and is written as soon as
             # it returns or raises, so no later wait can delay or lose it.
@@ -571,7 +576,9 @@ def stop_app_backend(
         # stop dropped the record and left that server running. Same drain as the
         # startup-failure branch: the identity recorded at spawn on Windows, the
         # spawn-instance vouch on POSIX, nothing aimed at a bare number.
-        gone = _drain_exited_root_tree(app_name, ap.proc, ap.pid_start_time, ap.spawn_instance)
+        gone = _drain_exited_root_tree(
+            app_name, ap.proc, ap.pid_start_time, ap.spawn_instance, _kill_by
+        )
         # The same refusal the live-root branch makes above, on the same grounds and
         # under the same condition: a WITHDRAWN ceiling cannot be told the app was
         # stopped while un-trusted code may still be serving. Positive survivors

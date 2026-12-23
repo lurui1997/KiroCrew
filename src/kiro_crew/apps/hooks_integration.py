@@ -1261,8 +1261,8 @@ _unfinished_stops: dict[concurrent.futures.Future[bool], str] = {}
 _unfinished_stops_lock = threading.Lock()
 
 
-def _submit_stop(executor: Executor, name: str) -> concurrent.futures.Future[bool]:
-    future = executor.submit(stop_app_backend, name)
+def _submit_stop(executor: Executor, name: str, **bounds: Any) -> concurrent.futures.Future[bool]:
+    future = executor.submit(stop_app_backend, name, **bounds)
     with _unfinished_stops_lock:
         _unfinished_stops[future] = name
     future.add_done_callback(_forget_stop)
@@ -1323,7 +1323,7 @@ async def _await_stops(stops: list[tuple[str, concurrent.futures.Future[bool]]])
             logger.info("Stopped app backend on gateway shutdown: %s", name)
 
 
-async def stop_spawned_backends_at_exit() -> None:
+async def stop_spawned_backends_at_exit(kill_by: float | None = None) -> None:
     """Finish every backend stop before the process exits, under one budget.
 
     The gateway's exit path calls this after the graceful shutdown, whether that
@@ -1344,7 +1344,11 @@ async def stop_spawned_backends_at_exit() -> None:
     still tracked is then stopped on its own worker, rather than a slot in the
     shared subprocess pool, so every SIGTERM goes out at once. With nothing
     running and nothing tracked, it returns at once.
+
+    *kill_by* (``time.monotonic``) cuts the wait before SIGKILL of the stops started
+    here, so a sweep that starts late still kills before the exit stops waiting.
     """
+    bounds = {} if kill_by is None else {"_kill_by": kill_by}
     with _unfinished_stops_lock:
         unfinished = list(_unfinished_stops.items())
     # ``cancel`` succeeds only on a stop no worker has picked up yet.
@@ -1356,6 +1360,6 @@ async def stop_spawned_backends_at_exit() -> None:
         return
     pool = ThreadPoolExecutor(max_workers=len(names), thread_name_prefix="mc-exit-backend-stop")
     try:
-        await _await_stops(stops + [(name, _submit_stop(pool, name)) for name in names])
+        await _await_stops(stops + [(name, _submit_stop(pool, name, **bounds)) for name in names])
     finally:
         pool.shutdown(wait=False)
