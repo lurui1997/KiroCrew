@@ -196,6 +196,7 @@ def get_triggered_skills(
     project_dir: str | Path | None = None,
     *,
     select: Callable[[], list[str] | None] | None = None,
+    split: Callable[[list[str]], tuple[list[str], list[str]]] | None = None,
     unusable: Collection[str] = (),
     only: Collection[str] | None = None,
 ) -> list[str]:
@@ -221,6 +222,8 @@ def get_triggered_skills(
     *select*, when given, may replace the matched set before the audit row
     is written; it returns ``None`` to keep the match. It is a callable, not
     a list, so the caller pays for it only when the match is being audited.
+    *split* likewise supplies the body/pointer decision the caller will deliver,
+    so the audit and the prompt use one current-frontmatter read.
 
     Returns at most ``max_triggered`` matcher results sorted by best overlap
     score; the cap does not apply to a list *select* returns, which replaces
@@ -313,7 +316,11 @@ def get_triggered_skills(
             # A pointer is an offer the agent may decline, so an auditor
             # reconstructing "was this procedure actually in the prompt?"
             # needs the split — the skill list alone does not answer it.
-            bodies, pointers = self.split_triggered(triggered, project_dir)
+            bodies, pointers = (
+                split(triggered)
+                if split is not None
+                else self.split_triggered(triggered, project_dir)
+            )
             metadata["bodies"] = ",".join(bodies)
             metadata["pointers"] = ",".join(pointers)
         if selected is not None:

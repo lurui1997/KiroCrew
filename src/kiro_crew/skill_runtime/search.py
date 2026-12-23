@@ -18,6 +18,7 @@ from typing import TYPE_CHECKING, Iterable, NamedTuple
 
 from kiro_crew.skill_runtime import catalog as _catalog
 from kiro_crew.skill_runtime import listing as _listing
+from kiro_crew.skill_runtime import scoped_memo
 
 if TYPE_CHECKING:
     from kiro_crew.skills import SkillsLoader
@@ -141,14 +142,19 @@ def _body_matches(
         cap = sk.PROJECT_SKILL_BODY_CAP if skill.get("confine_root") else None
         if cap is not None and int(skill.get("size_bytes", 0)) > cap:
             continue
-        # Read to match the terms; no skill is loaded for anyone.
+        # Read to match the terms; no skill is loaded for anyone. The row
+        # carries the exact path and confinement selected for this scope.
+        entry = sk._ScopedSkillEntry(
+            str(skill["key"]),
+            Path(str(skill["path"])),
+            skill.get("confine_root"),
+            skill.get("mapping_root"),
+            skill.get("identity"),
+            skill.get("selection"),
+        )
+        bound = scoped_memo.bind_for_read(loader, entry)
         with reads_are_not_loads():
-            if skill.get("mapping_root") is not None:
-                body = loader._read_global_skill_text(
-                    Path(skill["path"]), cap, canonical_root=skill.get("mapping_root")
-                )
-            else:
-                body = loader.load_skill(str(skill["key"]), project_dir, max_bytes=cap)
+            body = None if bound is None else loader._read_selected_skill(bound, cap)
         content = (body or "").lower()
         matched = {term for term in terms if _body_term_hits(content, [term])}
         if matched:

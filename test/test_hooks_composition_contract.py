@@ -279,8 +279,11 @@ _NEW_OWNER_DEFS: dict[str, tuple[str, ...]] = {
 #: every existing caller still fits.
 #: ``safe_read_file_bytes_nolink`` takes a keyword-only ``opened_path_allowed=None``
 #: (the dashboard save's ``view_file`` asks the read ceiling of the opened
-#: descriptor), so its callers fit too.
-_BASE_SHAPE_DIGEST = "3760ae5ca1a2b520148f62a4afc4c2eca4ce6acfb076a59921bbaf027f5f4c5c"
+#: descriptor), so its callers fit too. It also takes keyword-only
+#: ``expected_identity=None`` and ``expected_basename=None`` (a selected skill body read
+#: refuses an opened file whose identity or name changed after selection), so its
+#: callers fit too.
+_BASE_SHAPE_DIGEST = "f04cf603b953203da64bd09dcdcae466cc3e9b60a5a6d74f7a521ea75ab08169"
 
 #: Definitions that stay in the facade file, each because a guard, a contract or the
 #: ``compose`` ordering reads it there. The reason per entry is in

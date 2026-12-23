@@ -119,7 +119,7 @@ _LOADER_MEMBERS = {
         _pending_scripts_verdict _pending_scripts_verdict_at _project_catalog_rows
         _prune_versions _rank_key
         _read_candidate_pinned _read_enumerated_skill_bytes _read_exact_key
-        _read_global_skill_text
+        _read_global_skill_text _read_selected_skill
         _read_pending_meta _readable_frontmatter _recency_boost _record_use _redact_deep
         _redact_file_in_place
         _redact_validation_report _refresh_edition_paths _request_catalog_refresh
@@ -208,9 +208,10 @@ _LOADER_SIGNATURES = {
     "_prune_versions": "(self, versions_dir: 'Path') -> 'None'",
     "_rank_key": "(self, s: 'dict') -> 'tuple[float, float]'",
     "_read_candidate_pinned": "(self, pdir: 'Path') -> 'tuple[str, dict, list[dict]] | None'",
-    "_read_enumerated_skill_bytes": "(self, path: 'Path', within: 'str | None', *, max_bytes: 'int | None' = None, refusal_reasons: 'list[str] | None' = None, canonical_root: 'str | None' = None) -> 'bytes | None'",
+    "_read_enumerated_skill_bytes": "(self, path: 'Path', within: 'str | None', *, max_bytes: 'int | None' = None, refusal_reasons: 'list[str] | None' = None, canonical_root: 'str | None' = None, expected_identity: 'tuple[int, int] | None' = None) -> 'bytes | None'",
     "_read_exact_key": "(self, key: 'str', *, only: 'list[str] | None', project_dir: 'str | Path | None', max_bytes: 'int') -> '_ExactRead'",
-    "_read_global_skill_text": "(self, path: 'Path', max_bytes: 'int | None', *, canonical_root: 'str | None' = None, refusal_reasons: 'list[str] | None' = None, crlf_out: 'list[bool] | None' = None) -> 'str | None'",
+    "_read_global_skill_text": "(self, path: 'Path', max_bytes: 'int | None', *, canonical_root: 'str | None' = None, refusal_reasons: 'list[str] | None' = None, crlf_out: 'list[bool] | None' = None, expected_identity: 'tuple[int, int] | None' = None) -> 'str | None'",
+    "_read_selected_skill": "(self, entry: '_ScopedSkillEntry', max_bytes: 'int | None', *, refusal_reasons: 'list[str] | None' = None) -> 'str | None'",
     "_readable_frontmatter": "(self, path: 'Path', *, within: 'str | None', mtime: 'float | None' = None, canonical_root: 'str | None' = None) -> 'dict[str, str] | None'",
     "_read_pending_meta": "(self, slug: 'str', pdir: 'Path | None' = None, *, max_bytes: 'int | None' = None, refusal_reasons: 'list[str] | None' = None) -> 'dict'",
     "_recency_boost": "(self, path_str: 'str', fingerprint: 'str' = '') -> 'float'",
@@ -261,7 +262,7 @@ _LOADER_SIGNATURES = {
     "get_auto_skill_version": "(self, name: 'str') -> 'int'",
     "get_context": "(self, budget: 'int | None' = None, only: 'list[str] | None' = None, project_dir: 'str | Path | None' = None, project_body_budget: 'int | None' = None, *, discovery_only: 'bool' = False, required_parts_out: 'list[str] | None' = None, index_counts_out: 'dict[str, int] | None' = None) -> 'str'",
     "get_pending_skill": "(self, slug: 'str') -> 'dict | None'",
-    "get_triggered_skills": "(self, text: 'str', project_dir: 'str | Path | None' = None, *, select: 'Callable[[], list[str] | None] | None' = None, unusable: 'Collection[str]' = (), only: 'Collection[str] | None' = None) -> 'list[str]'",
+    "get_triggered_skills": "(self, text: 'str', project_dir: 'str | Path | None' = None, *, select: 'Callable[[], list[str] | None] | None' = None, split: 'Callable[[list[str]], tuple[list[str], list[str]]] | None' = None, unusable: 'Collection[str]' = (), only: 'Collection[str] | None' = None) -> 'list[str]'",
     "has_dollar_candidate": "(text: 'str') -> 'bool'",
     "is_auto_generated": "(self, name: 'str') -> 'bool'",
     "list_archived_auto_skills": "(self) -> 'list[dict]'",
@@ -320,7 +321,7 @@ _PENDING_SCRIPT_MAX_ENTRIES _PENDING_STAGED_HOOK _PROJECT_DIR_OPEN_FLAGS
 _PROJECT_SKILL_MAX_DEPTH _PROVENANCE_FORMAT
 _PROVENANCE_MARKER _RELOCATED_SKILLS _RETIRED_CONDUCTOR_SKILL_MAX_BYTES
 _SHELL_READ_VERBS _SHELL_SKILL_PATH_RE _SHORT_DESC_CHARS _SKILL_FILE
-_ScopedSkillEntry _TOOL_READ_PATH_KEYS _VALIDATION_REPORT_MAX_FINDINGS
+_ScopedSkillEntry _ScopedSkillSelection _TOOL_READ_PATH_KEYS _VALIDATION_REPORT_MAX_FINDINGS
 _VALIDATION_REPORT_MAX_STRING_CHARS _VALIDATION_REPORT_TRUNCATION_KEY _body_term_hits
 _build_auto_skill_content _builtin_dir_app_name _claim_dir_for_replacement
 _decode_skill_text _dedupe_identical_skills _disabled_app_names _dispose_superseded_slot
@@ -435,6 +436,87 @@ def _sibling_name_imports(source: str) -> list[str]:
                 if alias.name not in RUNTIME_MODULES
             )
     return hits
+
+
+class TestScopedBodyReadContract:
+    def test_scoped_body_paths_have_one_opening_helper(self) -> None:
+        scanned = [
+            FACADE_PATH.with_name("skills_body_reads.py"),
+            *sorted(RUNTIME_DIR.glob("*.py")),
+            FACADE_PATH.with_name("context_assembly") / "turn_message_skills.py",
+        ]
+        allowed = {
+            (
+                "skills_body_reads.py",
+                "_read_enumerated_skill_bytes",
+                "path.read_bytes",
+            ): "the shared enumerated-file reader",
+            (
+                "skills_body_reads.py",
+                "_read_enumerated_skill_bytes",
+                "path.open",
+            ): "the bounded branch of the shared enumerated-file reader",
+            (
+                "authoring.py",
+                "_write_new_skill_md",
+                "(skill_dir / 'SKILL.md').open",
+            ): "exclusive creation, not a body read",
+            (
+                "authoring.py",
+                "_create_skill_pinned",
+                "os.open",
+            ): "directory pinning for creation, not a body read",
+            (
+                "authoring.py",
+                "set_pinned",
+                "skill_file.read_bytes",
+            ): "owner-authorized rewrite input",
+            (
+                "authoring.py",
+                "set_inject_on_trigger",
+                "skill_file.read_bytes",
+            ): "owner-authorized rewrite input",
+            (
+                "catalog.py",
+                "_builtin_dir_app_name",
+                "open",
+            ): "an app manifest read, not a skill body",
+        }
+        seen: set[tuple[str, str, str]] = set()
+        for path in scanned:
+            tree = ast.parse(path.read_text(encoding="utf-8"))
+            parents = {
+                child: parent for parent in ast.walk(tree) for child in ast.iter_child_nodes(parent)
+            }
+            for node in ast.walk(tree):
+                if not isinstance(node, ast.Call):
+                    continue
+                function = node.func
+                call = function.id if isinstance(function, ast.Name) else ""
+                if isinstance(function, ast.Attribute):
+                    call = ast.unparse(function)
+                if not (
+                    call in {"open", "os.open"}
+                    or call.endswith((".open", ".read_bytes", ".read_text"))
+                ):
+                    continue
+                parent: ast.AST = node
+                while parent in parents and not isinstance(
+                    parents[parent], (ast.FunctionDef, ast.AsyncFunctionDef)
+                ):
+                    parent = parents[parent]
+                owner = parents.get(parent)
+                function_name = (
+                    owner.name
+                    if isinstance(owner, (ast.FunctionDef, ast.AsyncFunctionDef))
+                    else "<module>"
+                )
+                seen.add((path.name, function_name, call))
+        assert seen == set(allowed), {
+            "unexpected": sorted(seen - set(allowed)),
+            "missing": sorted(set(allowed) - seen),
+            "allow_reasons": allowed,
+        }
 
 
 class TestSurface(composition_contract_checks.ThePackageShipsWithTheWheel):
@@ -1176,7 +1258,7 @@ class TestSeamsReachTheRuntime:
         assert loader._resolve_path("renamed") == real
         assert loader.split_triggered(["renamed"]) == (["renamed"], [])
 
-    def test_a_class_level_body_read_patch_reaches_the_search_fallback(
+    def test_a_class_level_selected_body_patch_reaches_the_search_fallback(
         self, tmp_path, make_loader, monkeypatch
     ) -> None:
         _skill(tmp_path / "skills", "plain")
@@ -1185,8 +1267,8 @@ class TestSeamsReachTheRuntime:
         reads: list[str] = []
         monkeypatch.setattr(
             SkillsLoader,
-            "load_skill",
-            lambda self, name, *a, **kw: reads.append(name) or "zebra body",
+            "_read_selected_skill",
+            lambda self, entry, *a, **kw: reads.append(entry.key) or "zebra body",
         )
         assert [row["key"] for row in loader.search_skills("zebra")] == ["plain"]
         assert reads == ["plain"]

@@ -531,6 +531,8 @@ def safe_read_file_bytes_nolink(
     admit_hardlinked: Callable[[str, bytes], bool] | None = None,
     canonical_gate: bool = False,
     opened_path_allowed: Callable[[str], bool] | None = None,
+    expected_identity: tuple[int, int] | None = None,
+    expected_basename: str | None = None,
 ) -> bytes | None:
     """Like :func:`safe_read_file_bytes` but also rejects hardlinked inodes.
 
@@ -574,6 +576,12 @@ def safe_read_file_bytes_nolink(
     refuses the read. Asked of the descriptor rather than of a resolved name, so a
     link swapped between the caller's own check and this open cannot pass it.
 
+    *expected_identity* pins the read to the file selected by a caller that
+    enumerated the path earlier. The check uses the opened descriptor's identity,
+    so replacing or retargeting the selected path before this open is refused.
+    *expected_basename* likewise checks the kernel's name for that descriptor,
+    not the path string the caller selected.
+
     That final-component refusal comes from
     :func:`kiro_crew.platform_compat.open_file_no_reparse`, not from an
     ``O_NOFOLLOW`` flag, because the flag does not exist on Windows:
@@ -610,6 +618,9 @@ def safe_read_file_bytes_nolink(
     try:
         st = os.fstat(fd)
         hardlinked = st.st_nlink > 1
+        if expected_identity is not None and (st.st_dev, st.st_ino) != expected_identity:
+            _note_validated_read_refusal("identity_mismatch", st.st_nlink)
+            return None
         if not _stat.S_ISREG(st.st_mode):
             _note_validated_read_refusal("not_regular", st.st_nlink)
             return None
@@ -630,6 +641,11 @@ def safe_read_file_bytes_nolink(
                     reason = "sensitive"
                 _note_validated_read_refusal(reason, st.st_nlink)
             return None
+        if expected_basename is not None:
+            opened = _fd_real_path(fd)
+            if opened is None or os.path.basename(opened) != expected_basename:
+                _note_validated_read_refusal("basename_mismatch", st.st_nlink)
+                return None
         if within_root is not None:
             fd_real = _fd_real_path(fd)
             if fd_real is None:

@@ -8740,8 +8740,40 @@ still serves (a superseded generation is dropped on the next store), at most 16 
 them and `_VISIBLE_MEMO_MAX_ROWS` (32,768) catalog rows in total; a larger catalog is
 filtered per read, uncached and never truncated. An out-of-band edit of a
 flat skill's `app:` frontmatter line is therefore seen at the next catalog
-revalidation (a new list object), not on the very next read. The owner roots are
-resolved once per catalog TTL (`_owner_roots`), and until a walk vets the stored rows a
+revalidation (a new list object), not on the very next read. `_scoped_entries`, which
+expands an agent's `skill://` mapping on every turn, keeps its catalog-wide app-gated
+rows and each row's strict mapping resolve against the served list the same way
+(`skill_runtime/scoped_memo.py`, within the same bounds and dropped with the visible
+memo): the catalog-wide app gate runs again only when the disabled or released set
+changes, and the broad mapping match (`_matches_any`) resolves every catalog path once
+per list. Selection then re-checks only the candidate rows against the live app gate and
+a fresh mapping resolve, before choosing one copy per key; a stale winner falls through
+to the next live selected copy. Every `_scoped_entries` consumer therefore receives the
+same live selection, including scoped enumeration, trigger loading and both pinned-body
+paths. External mapping-walk rows enter after catalog app gating and skip that gate, so
+their `mapped/<digest>/<name>` provenance is never treated as an app owner. An exact-key
+body read opens the selected path once and compares the opened descriptor's device and
+inode with the identity `bind_for_read` recorded just before the open. The same descriptor
+helper requires the kernel-reported basename `SKILL.md`; every legitimate catalog row
+comes from `_iter_skill_files`, whose confined and provider walks enumerate only that
+filename. Stored snapshot admission applies the same basename rule before accepting a
+provider row. A link retargeted or a file replaced after that stat, or a forged row
+naming another file, is therefore refused as `reader_refused`; the bytes are decoded
+from that same descriptor, with the project and canonical-root fences, body caps and
+HTML refusal unchanged. The body reads that open a selected row bind it this way: exact
+reads (and the pinned, `$key` and `skill_search` reads built on them), mapped trigger
+injection, the restricted always-on bodies of legacy delivery, and the search body
+fallback. Reads that still open a skill by key are outside this rule, as on main:
+project skill bodies appended in delivery, unmapped trigger loading, the dashboard
+search route's project body, `injected_chars`, the unrestricted always-on bodies of
+legacy delivery, and the exact read served while the catalog is still building. Enumeration records no identities. Each selected row carries the mapping globs,
+project, app gates and expanded match inputs that admitted it; immediately before a body
+open, `scoped_memo.bind_for_read` stats that one path and rechecks that one row against
+those inputs. A repoint before the stat fails the live check, and one after the stat
+fails the descriptor identity. A turn that reads no body adds no stats; a turn that
+reads N bodies adds N stats, including under a `*` mapping. Catalog-wide work stays
+memoized until the next rebuild. The owner
+roots are resolved once per catalog TTL (`_owner_roots`), and until a walk vets the stored rows a
 flat row's saved metadata answers its `app:` line while its stat fingerprint matches,
 as `list_skills` already caches it (`_prime_gate_frontmatter`): a restarted process
 reads and vets only the files the index holds no current row for.
@@ -9572,7 +9604,7 @@ serves the first matched copy per key. A matched copy another root won is read
 by its own path, fenced to the narrowest admitted root (this loader's roots
 plus the provider roots) that holds it. Budgeted always-loading reads a pinned
 body by path, so it serves that copy; triggers and the unbudgeted legacy
-renderer read the winning copy by key, so they leave it out. The body search
+renderer leave out a matched copy another root won. The body search
 index is keyed by path
 so scopes serving different copies of one key do not overwrite each other's
 entry. A project copy whose key an operator root holds is still dropped.
@@ -10346,6 +10378,18 @@ authority and a second resolution path running beside it is how the two drift ap
 and it withholds the confined project tier, whose containment is knowable only from
 the enumeration.
 
+For a complete scoped catalog, the selected row is both the row checked live and
+the row opened. A rejected same-key copy falls through before its key is taken.
+Each `_scoped_entries` call expands mapping prefixes once, then rechecks only each
+row's target and app gate. Body reads use the selected path through project
+confinement or the admitted canonical-root global reader. Exact reads on a complete
+catalog, pinned delivery and the search body fallback never re-resolve the body by key. Trigger matching and legacy
+always-loading still derive decision metadata from the winning copy, so both leave
+out a mapped row carrying `mapping_root` instead of pairing one copy's decision
+with another copy's body. A body read takes a fresh scoped selection, so a primary
+same-key copy that appears before the next catalog rebuild cannot replace an
+extra-root copy the mapping selected on surfaces that deliver it.
+
 **What still costs O(N) per turn, and what does not.** `list_skills` does not stat
 every unconfined row on the calling thread to decide whether its persisted metadata
 row is still current. The walk records those fingerprints
@@ -10444,7 +10488,11 @@ reduces its contribution to a single `[Relevant skills for this message]` line �
 name, truncated description, `SKILL.md` path, containing dir — rendered by
 `trigger_hint()`, and the agent reads the file if the skill applies, the same
 affordance `## Available Skills` already directs it to. `split_triggered()`
-partitions one match into bodies and pointers, so a mixed match emits both.
+partitions one match into bodies and pointers, so a mixed match emits both. For a
+mapped turn, the same decision helper reads current frontmatter only for the triggered
+selected rows; its result is passed into `get_triggered_skills` for the `skill_trigger`
+audit and then reused for delivery. A saved opt-out therefore cannot leave the audit
+saying pointer while a stale catalog field injects the body.
 
 That opt-out applies only to unconfined installed and provider skills. A project skill
 always goes through full-body injection even if its frontmatter says
@@ -10563,9 +10611,12 @@ the event loop; the authoritative resolved check stays at the write boundary in
 owned in the listing and is still refused on write — the failure mode is a toggle
 that reports an error, never a foreign file being rewritten. For the same reason
 `size_bytes` reuses the stat the frontmatter cache already needed for an unconfined
-skill's mtime, so those rows still cost one stat. A confined project row never stats
-its cached path: a checkout can replace that name with a Windows UNC link after
+skill's mtime, so those rows still cost one stat. The listing never stats a confined
+project row's cached path: a checkout can replace that name with a Windows UNC link after
 enumeration, and a stat would initiate the outbound connection before confinement ran.
+The body-read bind (`scoped_memo.bind_for_read`) does stat a selected project row, which
+is safe because no project root resolves where `project_skill_traversal_supported()` is
+false, so Windows has no confined project rows.
 Its size and content-digest cache token instead come from bytes admitted by the
 descriptor-pinned no-link reader.
 

@@ -1928,6 +1928,33 @@ class TestARootSetChangeInvalidatesTheCatalog:
         assert second._load_catalog_snapshot("") is None, "an unbound key/path pair was served"
         assert sorted(_keys(second._iter())) == ["alpha", "beta"]
 
+    def test_a_provider_snapshot_row_naming_non_skill_markdown_is_not_delivered(
+        self, harness, monkeypatch
+    ):
+        provider = harness.home / "provider"
+        body = provider / "apps" / "tool" / "skills" / "rogue" / "notes.md"
+        body.parent.mkdir(parents=True)
+        body.write_text(
+            "---\nname: rogue\ndescription: not a skill\n---\nunrelated text\n",
+            encoding="utf-8",
+        )
+        monkeypatch.setattr(skills_module, "_trusted_skill_roots", lambda: (str(provider),))
+        first = harness.loader()
+        index = first._search_index
+        assert index is not None
+        assert (
+            index.store_catalog(
+                first._catalog_scope_id(""),
+                [("rogue", str(body), "")],
+                epoch=index.catalog_epoch(),
+            )
+            == "stored"
+        )
+
+        second = harness.loader()
+        harness.stub_walk(second, monkeypatch, rows=[], blocked=False)
+        assert second.read_scoped_skill("rogue") is None
+
     def test_an_admitted_provider_target_still_binds_by_its_leaf(self, harness):
         """An app's skills are symlinked in, so the stored path resolves out of root."""
         loader = harness.loader()

@@ -179,6 +179,20 @@ def _family_line(skills: list[dict]) -> str:
     return text
 
 
+def _trigger_injects_body(
+    loader: SkillsLoader,
+    skill_file: Path,
+    within: str | None,
+    *,
+    canonical_root: str | None = None,
+) -> bool | None:
+    """Current body/pointer choice for one selected skill, or ``None`` if unreadable."""
+    meta = loader._readable_frontmatter(skill_file, within=within, canonical_root=canonical_root)
+    if meta is None:
+        return None
+    return within is not None or meta.get("inject_on_trigger", "").strip().lower() != "false"
+
+
 def split_triggered(
     loader: SkillsLoader, names: list[str], project_dir: str | Path | None = None
 ) -> tuple[list[str], list[str]]:
@@ -211,15 +225,13 @@ def split_triggered(
         if found is None:
             continue
         skill_file, within = found
-        # A reader on the per-message path: one SKILL.md that is not UTF-8
-        # costs its own match, never the turn (rationale on the helper).
-        meta = loader._readable_frontmatter(skill_file, within=within)
-        if meta is None:
+        injects = _trigger_injects_body(loader, skill_file, within)
+        if injects is None:
             continue
-        if within is None and meta.get("inject_on_trigger", "").strip().lower() == "false":
-            pointer_only.append(name)
-        else:
+        if injects:
             enforced.append(name)
+        else:
+            pointer_only.append(name)
     return enforced, pointer_only
 
 
@@ -616,13 +628,16 @@ def _legacy_context(
     scopes pinned skills exactly as the lazy-load path does — the default
     block must not be the one that leaks a repo-scoped skill.
     """
+    from kiro_crew import skills as sk  # circular import: the facade imports this module
+
+    selected = {str(s["key"]): s for s in all_skills}
     always = loader.get_always_skills(project_dir)
     if restricted:
-        allowed = {s["key"] for s in all_skills} | {s["name"] for s in all_skills}
-        # Always-loading reads the winning copy by key, so a key whose mapped
-        # copy is another root's (it carries its own mapping_root) is left out.
+        # Trigger and always metadata come from the winning copy. A mapped
+        # shadowed copy therefore cannot safely supply this body's bytes, and
+        # a frontmatter name is not a selected catalog key.
         shadowed = {s["key"] for s in all_skills if s.get("mapping_root")}
-        always = [a for a in always if a in allowed and a not in shadowed]
+        always = [a for a in always if a in selected and a not in shadowed]
     parts: list[str] = []
     project_skills = [s for s in all_skills if s.get("confine_root")]
     project_keys = {s["key"] for s in project_skills}
@@ -631,7 +646,22 @@ def _legacy_context(
     for name in always:
         if name in project_keys:
             continue
-        content = loader.load_skill(name, project_dir)
+        if restricted:
+            row = selected[name]
+            entry = sk._ScopedSkillEntry(
+                name,
+                Path(str(row["path"])),
+                row.get("confine_root"),
+                row.get("mapping_root"),
+                row.get("identity"),
+                row.get("selection"),
+            )
+            from kiro_crew.skill_runtime import scoped_memo
+
+            bound = scoped_memo.bind_for_read(loader, entry)
+            content = None if bound is None else loader._read_selected_skill(bound, None)
+        else:
+            content = loader.load_skill(name, project_dir)
         if content:
             stripped = loader.strip_frontmatter(content)
             parts.append(f"### Skill: {name}\n\n{stripped}")

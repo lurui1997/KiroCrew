@@ -254,7 +254,7 @@ def list_skills(
         syscall when this process's walk fingerprinted it and the stored
         metadata still carries that fingerprint.
         """
-        name, skill_file, project_root, mapping_root = entry
+        name, skill_file, project_root, mapping_root, _identity, _selection = entry
         if project_root is not None:
             return True
         hinted = hinted_fingerprint(skill_file, mapping_root)
@@ -289,7 +289,7 @@ def list_skills(
         it: ``GET /api/skills`` answers 500 and every chat turn's context build
         fails.
         """
-        name, skill_file, project_root, mapping_root = entry
+        name, skill_file, project_root, mapping_root, _identity, _selection = entry
         fingerprint = ""
         changed = None
         reads = 0
@@ -365,7 +365,7 @@ def list_skills(
         if read is None:
             continue  # one unreadable file, already warned about; the index goes on
         meta, size_bytes, fingerprint, changed, reads = read
-        name, skill_file, project_root, mapping_root = entry
+        name, skill_file, project_root, mapping_root, identity, selection = entry
         if changed is not None:
             changed_metadata.append(changed)
         skill_reads += reads
@@ -380,6 +380,8 @@ def list_skills(
                 # this row was read under instead of guessing at one.
                 "confine_root": project_root,
                 "mapping_root": mapping_root,
+                "identity": identity,
+                "selection": selection,
                 "key": name,
                 "name": meta.get("name", name),
                 "description": meta.get("description", name),
