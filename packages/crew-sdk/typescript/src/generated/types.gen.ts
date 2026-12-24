@@ -363,6 +363,10 @@ export type Capabilities = {
         mcp_tools?: boolean;
         mid_turn_question?: boolean;
         /**
+         * Amendment, 2026-12-23, proposed: whether the chat list and a chat's items serve a Shared Crew teammate, a person the owner let into this Kiro Crew. False to an app credential.
+         */
+        teammate_chats?: boolean;
+        /**
          * Amendment, 2026-12-23, proposed: whether a tool call and an approval of a chat carry the fields the engine gave them (McpCallItemCrew, McpApprovalRequestItemCrew, the `crew` of an OwnerApproval) and the chat stream's Response its `crew.stop_reason`. False to an app credential: only the machine owner's routes give them.
          */
         tool_call_details?: boolean;
@@ -4938,7 +4942,7 @@ export type ListChatsErrors = {
      */
     401: Error;
     /**
-     * 403: insufficient_scope, grant_paused, owner_only. owner_only is a caller that is not a verified app credential and not the machine owner: a person the owner let into a Shared Crew, or any other dashboard caller. Carries X-Crew-Quota-* on delegated-credential requests.
+     * 403: insufficient_scope, grant_paused, owner_only. owner_only is a caller that is not a verified app credential, not the machine owner and not a Shared Crew teammate (a person the owner let into this Kiro Crew). Carries X-Crew-Quota-* on delegated-credential requests.
      */
     403: Error;
     /**
@@ -5088,7 +5092,7 @@ export type ListChatItemsErrors = {
      */
     401: Error;
     /**
-     * 403: owner_only, a caller that is not the machine owner: an app credential, a person the owner let into a Shared Crew, or any other dashboard caller.
+     * 403: owner_only, a caller that is neither the machine owner nor a Shared Crew teammate (a person the owner let into this Kiro Crew): an app credential, or any other dashboard caller.
      */
     403: Error;
     /**

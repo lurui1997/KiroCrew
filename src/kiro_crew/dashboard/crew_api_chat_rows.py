@@ -23,7 +23,9 @@ out. It leaves out:
 * on a Kiro Crew where Shared Crew runs, every chat whose own recorded creator is not
   the machine owner, a legacy or unattributed one included; elsewhere, a chat whose
   recorded creator is another person. A grant is approved by the machine owner
-  alone, so the owner is always the person who approved it.
+  alone, so the owner is always the person who approved it. A Shared Crew teammate's
+  own read (``crew_api_teammate``) skips this one rule, as the dashboard shows them
+  every person's chats.
 
 A chat's ``id`` is ``chat_`` and a keyed hash, under this gateway's own secret, of the
 chat's history key, which stays the same across restarts where a slot key does not.
@@ -134,12 +136,18 @@ def _is_channel_key(key: object) -> bool:
 
 
 def listed(
-    row: Mapping[str, Any], slot: Any, is_owner: Callable[[Any], bool], *, shared: bool
+    row: Mapping[str, Any],
+    slot: Any,
+    is_owner: Callable[[Any], bool],
+    *,
+    shared: bool,
+    any_creator: bool = False,
 ) -> bool:
     """Whether the chat of *row* (its live *slot*) may be listed to an app at all.
 
     *is_owner* says whether a recorded creator principal is the machine owner;
-    *shared* says whether Shared Crew runs on this gateway.
+    *shared* says whether Shared Crew runs on this gateway. *any_creator* lists a chat
+    whoever started it, for a Shared Crew teammate; every other rule holds.
     """
     if slot is None or not isinstance(row.get("key"), str) or not row["key"]:
         return False
@@ -168,6 +176,8 @@ def listed(
     if row["key"].startswith("workflow-") and linked and linked != session_key_for(row["key"]):
         # A result tab is not its own chat: listing it gives two rows one transcript id.
         return False
+    if any_creator:
+        return True
     from kiro_crew.shared_crew.attribution import is_person, slot_attribution
     from kiro_crew.shared_crew.contracts import AttributionAvailability
 
@@ -191,6 +201,7 @@ def build(
     models: Collection[str],
     is_owner: Callable[[Any], bool],
     shared: bool,
+    any_creator: bool = False,
 ) -> list[dict[str, Any]]:
     """The chat rows of *rows* (sidebar rows of the live *slots*), oldest first by
     ``created_at``, then by ``id``. A chat :func:`listed` refuses is left out.
@@ -201,7 +212,13 @@ def build(
     kept = [
         row
         for row in rows
-        if listed(row, slots.get(str(row.get("key") or "")), is_owner, shared=shared)
+        if listed(
+            row,
+            slots.get(str(row.get("key") or "")),
+            is_owner,
+            shared=shared,
+            any_creator=any_creator,
+        )
     ]
     ids = {row["key"]: chat_id(id_key_bytes, row["history_key"]) for row in kept}
     out: list[dict[str, Any]] = []

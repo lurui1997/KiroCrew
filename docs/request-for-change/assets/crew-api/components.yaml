@@ -1254,6 +1254,10 @@ components:
               description: Whether POST /v1/crew/chats, for the machine owner, can be used. It is false while Shared
                 Crew is on, to an app credential, and to a caller the gateway cannot tell is the machine owner, whose
                 create is 403 owner_only (amendment, 2026-12-23, proposed).
+            teammate_chats:
+              type: boolean
+              description: 'Amendment, 2026-12-23, proposed: whether the chat list and a chat''s items serve a
+                Shared Crew teammate, a person the owner let into this Kiro Crew. False to an app credential.'
         agents:
           type: object
           additionalProperties:

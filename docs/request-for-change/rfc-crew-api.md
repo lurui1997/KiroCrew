@@ -217,9 +217,9 @@ There are 49 Public operations, counted by method and path, and four more below 
 | GET | `/v1/crew/bots/{id}/goals` | `bots:read` | — | 1b, preview | A Bot's goals, key results and readings |
 | GET | `/v1/crew/bots/{id}/reports` | `bots:read` | — | 1b, preview | A Bot's weekly and monthly reports |
 | POST | `/v1/crew/bots/{id}/wake` | `bots:wake` | — | 1b, preview | Wake a Bot; the body carries only a reference number |
-| GET | `/v1/crew/chats` | `chats:list` | — | 1b, preview | The user's chats on this Kiro Crew, metadata only (proposed amendment, 2026-12-06) |
+| GET | `/v1/crew/chats` | `chats:list` | — | 1b, preview | The user's chats on this Kiro Crew, metadata only (proposed amendment, 2026-12-06). Also served to a Shared Crew teammate, with titles ([teammate reads of chats](#36-teammate-reads-of-chats-proposed-amendment-2026-12-23), proposed amendment, 2026-12-23) |
 | POST | `/v1/crew/chats` | machine owner only (no scope yet) | — | 1b, preview | Creates an empty chat in the owner's own dashboard. The default folder, approval mode, memory mode, Crew Mode, previous chat's working directory and default color the owner set for new chats are not applied. When the gateway cannot tell that a request comes from the machine owner, so that `GET /v1/crew/chats` would leave the chat out, the answer is 403 `owner_only` and nothing is made. For example, with `dashboard.tailscale.trust_identity` on, the gateway does not currently recognize the owner on a request Tailscale names as the owner's own login. A request made on the gateway's own computer, directly to its loopback address, works. While Shared Crew is on, a create is 422 `capability_unavailable` and makes nothing. When Shared Crew is turned on later, an empty chat made here before stays in the dashboard's chat list, but `GET /v1/crew/chats` can leave it out, and its id is then 404 until Shared Crew is off again. The chat starts on Normal, the strictest approval mode. It is a persistent chat, whatever default memory mode the owner set. It reads and writes memory. The body is empty or `{}`; any field is 400 `invalid_request`. The answer is 201 with the chat's `ChatSummary`; its id works at once on the other chat routes. Accepts `Idempotency-Key` (proposed amendment, 2026-12-23) |
-| GET | `/v1/crew/chats/{chat_id}/items` | machine owner only (no scope yet) | — | 1b, preview | A chat's messages as `message` items and its tool calls as `mcp_call` items, an approval shown on its call, the texts redacted as the dashboard sends them. While a turn runs, its own rows are left out until it ends. An id the chat list would not list to the caller is answered as an unknown id, and a chat whose running turn's rows cannot be told apart is answered 409 `chat_busy` (proposed amendment, 2026-12-15, amended 2026-12-16). Each item names its row's time in `crew.ts`, and a tool call its `crew.tool_call_id` (proposed amendment, 2026-12-17). A tool call also carries the engine's `crew.kind` and `crew.status` (`pending`, `in_progress`, `completed` or `failed`); its input object, edits, files and output size are only in the chat's stream and null here ([tool call details](#35-tool-call-details-amendment-2026-12-23), amendment, 2026-12-23, accepted by a maintainer on 2026-12-23) |
+| GET | `/v1/crew/chats/{chat_id}/items` | machine owner or a Shared Crew teammate (no scope yet; teammate: proposed amendment, 2026-12-23) | — | 1b, preview | A chat's messages as `message` items and its tool calls as `mcp_call` items, an approval shown on its call, the texts redacted as the dashboard sends them. While a turn runs, its own rows are left out until it ends. An id the chat list would not list to the caller is answered as an unknown id, and a chat whose running turn's rows cannot be told apart is answered 409 `chat_busy` (proposed amendment, 2026-12-15, amended 2026-12-16). Each item names its row's time in `crew.ts`, and a tool call its `crew.tool_call_id` (proposed amendment, 2026-12-17). A tool call also carries the engine's `crew.kind` and `crew.status` (`pending`, `in_progress`, `completed` or `failed`); its input object, edits, files and output size are only in the chat's stream and null here ([tool call details](#35-tool-call-details-amendment-2026-12-23), amendment, 2026-12-23, accepted by a maintainer on 2026-12-23) |
 | GET | `/v1/crew/chats/{chat_id}/stream` | machine owner only (no scope yet) | — | 1b, preview | The running turn of a dashboard chat as Server-Sent Events of the Responses subset, one `message` item per text segment and, between them in turn order, one `mcp_call` item per tool call and one `mcp_approval_request` item, with its `apr_` id, per approval the turn raises (proposed amendment, 2026-12-17). `sequence_number` counts within the run of the turn; `response_id` (the id in `response.created`) with `starting_after=N` resumes that run after event N, and a `response_id` that is not the running turn's is 410 `response_ended`. Nothing is stored: when no turn runs the answer is 404 `turn_not_running`, and the chat's items hold the reply. An id the chat list would not list to the caller is answered as an unknown id (proposed amendment, 2026-12-15). Each `mcp_call` item carries what the engine said of the call: `crew.kind`, `crew.status`, `crew.input`, `crew.diffs`, `crew.locations`, `crew.output_truncated` and `crew.output_bytes`, all but the first two given nowhere else; each `mcp_approval_request` item names its call and the options the engine offered, and the last event's `Response` says in `crew.stop_reason` why the engine ended the turn ([tool call details](#35-tool-call-details-amendment-2026-12-23), amendment, 2026-12-23, accepted by a maintainer on 2026-12-23) |
 | GET | `/v1/crew/artifacts` | `artifacts:read` | — | 1b, preview | List the grant's artifacts |
 | POST | `/v1/crew/artifacts` | `artifacts:write` | — | 1b, preview | Create an artifact |
@@ -577,6 +577,35 @@ values ACP gives it. The fields are added under `crew`; no field changes its mea
    after that names no call. The same holds for a call past the first 512 of its turn, and for one whose
    id is over 1,024 bytes: the gateway tracks no more.
 6. An approval's fields are kept in memory only, so they are null after a gateway restart.
+
+#### 3.6 Teammate reads of chats (proposed amendment, 2026-12-23)
+
+Waiting for a maintainer's sign-off. A person the machine owner let into a Shared Crew sees the
+owner's live chats in the dashboard. These rules let a client they use read the same chats.
+
+1. A Shared Crew teammate, a person the machine owner let into this Kiro Crew, may call
+   `GET /v1/crew/chats` and `GET /v1/crew/chats/{chat_id}/items`. They are identified as the dashboard
+   identifies them, on the same address; no new credential is issued. Every other Crew API route
+   answers them as before. `GET /v1/crew/chats/{chat_id}/stream` stays 403 `owner_only`, so a client
+   reads the items again for a turn's reply once the turn has ended.
+2. A teammate is listed the live chats the dashboard shows them, whoever started them, except an
+   incognito or temporary chat, a chat an app owns, a chat a messaging channel started and the
+   short-lived chat of an API turn. The machine owner's list and an app's list do not change.
+3. A chat that is not listed to the teammate is 404 `not_found`, with the same body as an id that was
+   never given out.
+4. What a teammate reads is redacted whatever the owner's redaction setting is, each title and each
+   saved row on its own.
+5. The [tool call details](#35-tool-call-details-amendment-2026-12-23) are null for a teammate, but
+   for `crew.tool_call_id`. The dashboard does not send a teammate these fields. The `output` of a tool
+   call is null and its `arguments` are empty for a teammate, whether the call had them or not. Any
+   other text of a tool call that was cut before it was saved is given as its cut mark alone.
+6. Each request checks again that the caller is still a teammate and that the chat is still listed to
+   them. For a teammate who comes through the Kiro relay, the relay decides whether the person still
+   has access.
+7. These routes only read. This amendment gives a teammate no way to send to, stop, change, close or
+   create a chat, or to answer an approval or a question.
+8. `GET /v1/crew/capabilities` reports `teammate_chats`: true to the machine owner on a gateway that
+   serves teammates these routes, false to an app.
 
 ### 4. Errors, request id, quota headers, idempotency
 

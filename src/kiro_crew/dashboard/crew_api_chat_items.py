@@ -1,10 +1,10 @@
 """``GET /v1/crew/chats/{chat_id}/items``: one chat's messages, as output items.
 
-Who it serves: the machine owner alone. An app credential is refused ``403
-owner_only`` before the handler (no row of ``crew_api_auth.APP_SERVED_ROUTES`` names
-the route), and so is a Shared Crew teammate (``_host_owner_refusal``).
+Who it serves: the machine owner and a Shared Crew teammate (``crew_api_teammate``). An
+app credential is refused ``403 owner_only`` before the handler (no row of
+``crew_api_auth.APP_SERVED_ROUTES`` names the route), and any other caller in it.
 
-Which chats: exactly the ids ``GET /v1/crew/chats`` lists to the owner now. Each
+Which chats: exactly the ids ``GET /v1/crew/chats`` lists to the caller now. Each
 request walks the live slots, asks :func:`crew_api_chat_rows.listed` of each and
 compares the id it would list with ``hmac.compare_digest``; no id is kept between
 requests. An id no listed chat has, an incognito or temporary chat's included, is
@@ -58,8 +58,8 @@ session, not an ``Authorization`` credential, and not a request the pane relay
 forwarded) every text gets the dashboard's own pass for the same field
 (``chat_utils_display._redact_for_display``) and nothing else, so the texts follow the
 owner's redaction setting as the slot detail's do, and a user's own words get none, as
-there. Every other caller gets ``redact_exfiltration_urls``, then ``redact_credentials``
-in full, whatever the setting. An item's id is a keyed hash of the chat and of its row's own identity
+there. Every other caller, a teammate too, gets ``redact_exfiltration_urls``, then
+``redact_credentials`` in full, whatever the setting. An item's id is a keyed hash of the chat and of its row's own identity
 (``meta.mid``), never of its place, so it stays the same across reads.
 
 Every item carries a ``crew`` object, which only this route gives: ``crew.ts`` is its
@@ -72,7 +72,8 @@ it are the ``kind`` and the ``status`` word (``failed`` included, which the top-
 fields do not tell) the engine gave the call, each ``null`` when it gave none and for a
 row saved before they were kept. A call that never ended keeps the last status the engine
 gave. The other ``crew_tool_data.FIELDS`` are always ``null`` here: no row keeps them, and
-only the live stream gives them.
+only the live stream gives them. A teammate is given none of ``crew_tool_data.FIELDS``
+and no ``arguments`` or ``output`` (``crew_api_teammate.for_teammate``).
 
 Logs and audit rows carry ids, counts and ``found=yes/no/busy``; never a text.
 """
@@ -88,13 +89,12 @@ from typing import Any, Final
 
 from aiohttp import web
 
-from kiro_crew.dashboard import crew_api_chat_rows
+from kiro_crew.dashboard import crew_api_chat_rows, crew_api_teammate
 from kiro_crew.dashboard.crew_api_auth import OWNER_ONLY_PUBLIC_ROUTES
 from kiro_crew.dashboard.crew_api_chat_names import ID_PREFIX, ITEMS_PATH
 from kiro_crew.dashboard.crew_api_conversation_lists import _page, _paging
 from kiro_crew.dashboard.crew_api_conversations import audit
 from kiro_crew.dashboard.crew_api_errors import contract_error, request_id_for
-from kiro_crew.dashboard.crew_api_grant_requests import _host_owner_refusal
 from kiro_crew.dashboard.crew_api_owner import owner_route
 from kiro_crew.dashboard.crew_api_response_reads import _bad, _Invalid
 from kiro_crew.dashboard.crew_tool_data import FIELDS, META_KEY, SAVED, saved_fields, shown_id
@@ -165,11 +165,16 @@ def _is_chat_id(value: str) -> bool:
 
 
 def _find(
-    rows: list[dict[str, Any]], slots: dict[str, Any], wanted: str, owner_id: str
+    rows: list[dict[str, Any]],
+    slots: dict[str, Any],
+    wanted: str,
+    owner_id: str,
+    *,
+    any_creator: bool = False,
 ) -> tuple[Any, bytes, str] | None:
     """The live slot, the id key and the history key of the listed chat whose id is
-    *wanted*, else ``None``. Blocks: it reads the gateway secret and the owner's
-    principal ids."""
+    *wanted*, else ``None``. *any_creator* for a teammate's read. Blocks: it reads the
+    gateway secret and the owner's principal ids."""
     from kiro_crew.dashboard.crew_api_chats import owner_test
     from kiro_crew.dashboard.token_secret import _get_secret
     from kiro_crew.shared_crew.owner import owner_principal_ids
@@ -184,7 +189,9 @@ def _find(
     found = None
     for row in rows:
         slot = slots.get(str(row.get("key") or ""))
-        if not crew_api_chat_rows.listed(row, slot, is_owner, shared=shared):
+        if not crew_api_chat_rows.listed(
+            row, slot, is_owner, shared=shared, any_creator=any_creator
+        ):
             continue
         # Every listed chat is compared, so the time taken does not say which one matched.
         if hmac.compare_digest(crew_api_chat_rows.chat_id(key, row["history_key"]), wanted):
@@ -454,8 +461,10 @@ def _not_found(request: web.Request) -> web.Response:
 
 
 async def _list_items(request: web.Request) -> web.Response:
-    if (denied := await _host_owner_refusal(request, OPERATION)) is not None:
+    denied = await crew_api_teammate.chat_reader_refusal(request, OPERATION)
+    if denied is not None:
         return denied
+    teammate = crew_api_teammate.is_teammate(request)
     try:
         limit, newest_first, after = _paging(request)
     except _Invalid as invalid:
@@ -471,7 +480,9 @@ async def _list_items(request: web.Request) -> web.Response:
         # The app audience's rows, as the chat list reads them.
         source = await shared_slot_list(state, include_check_status=False, dashboard_user=False)
         owner_id = str(getattr(state, "owner_id", "") or "")
-        found = await asyncio.to_thread(_find, source, dict(state._slots), wanted, owner_id)
+        found = await asyncio.to_thread(
+            _find, source, dict(state._slots), wanted, owner_id, any_creator=teammate
+        )
         items: list[dict[str, Any]] | str | None = None
         if found is not None:
             items = await _read(
@@ -480,6 +491,8 @@ async def _list_items(request: web.Request) -> web.Response:
                 owner=_owner_own_dashboard(request),
                 page=(limit, newest_first, after),
             )
+            if teammate and isinstance(items, list):
+                items = crew_api_teammate.for_teammate(items)
     except TranscriptBusy:
         items = BUSY
     except TranscriptWithheld:
@@ -708,5 +721,5 @@ async def _read(
 
 
 #: GET /v1/crew/chats/{chat_id}/items. The owner gate judges every caller, and refuses
-#: an app credential; the handler then asks for the machine owner.
+#: an app credential; the handler then asks for the machine owner or a teammate.
 api_chat_items = owner_route(_list_items, OPERATION)

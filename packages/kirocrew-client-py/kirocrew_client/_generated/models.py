@@ -210,6 +210,10 @@ class Features(BaseModel):
     instance_events: bool | None = None
     mcp_tools: bool | None = None
     mid_turn_question: bool | None = None
+    teammate_chats: bool | None = None
+    """
+    Amendment, 2026-12-23, proposed: whether the chat list and a chat's items serve a Shared Crew teammate, a person the owner let into this Kiro Crew. False to an app credential.
+    """
     tool_call_details: bool | None = None
     """
     Amendment, 2026-12-23, proposed: whether a tool call and an approval of a chat carry the fields the engine gave them (McpCallItemCrew, McpApprovalRequestItemCrew, the `crew` of an OwnerApproval) and the chat stream's Response its `crew.stop_reason`. False to an app credential: only the machine owner's routes give them.
