@@ -11,7 +11,7 @@ import logging
 import os
 import shutil
 import sys
-from collections.abc import MutableMapping
+from collections.abc import Mapping, MutableMapping
 from pathlib import Path
 
 from kiro_crew import platform_compat
@@ -49,6 +49,45 @@ def _mise_bin() -> str | None:
         if usable:
             return str(candidate)
     return None
+
+
+#: Variables :func:`kiro_crew.env.activate_mise` never takes from ``mise env``: Kiro
+#: Crew's own switches, and the loader, interpreter and git variables that make a
+#: program the gateway starts later run other code. mise prints any ``[env]`` entry of
+#: the configs it reads, so these would otherwise reach the gateway and every child.
+_DENIED_PREFIXES = ("KIROCREW_", "LD_", "DYLD_", "PYTHON", "GIT_")
+_DENIED_NAMES = frozenset({"NODE_OPTIONS", "BASH_ENV", "ENV", "HOME"})
+
+
+def mise_env_denied(key: str) -> bool:
+    """Whether :func:`kiro_crew.env.activate_mise` drops *key* from mise's output.
+
+    Matched without case: Windows reads variable names that way.
+    """
+    upper = key.upper()
+    return upper in _DENIED_NAMES or upper.startswith(_DENIED_PREFIXES)
+
+
+def _run_mise(
+    mise: str, args: list[str], env: Mapping[str, str], timeout_secs: float
+) -> tuple[int, str] | None:
+    """Run *mise* with *args* inside the sandbox: ``(exit code, output)``, or ``None``.
+
+    The binary sits where the sandboxed agent writes as the same account
+    (``~/.local/bin/mise``, or any agent-writable ``PATH`` folder), and mise runs the
+    commands its configs name, so the gateway never runs it outside the sandbox. It
+    goes through the kiro-cli probes' runner (``kiro_cli._sandboxed_probe``) at the
+    configured tier; a host with no sandbox backend runs it unconfined, as before.
+    ``MISE_QUIET`` keeps warnings out of the output, which holds stdout and stderr
+    together. ``None`` when it could not run or its answer is not whole.
+    """
+    # Call-time import: ``kiro_cli`` imports ``kiro_crew.env``, which imports this.
+    from kiro_crew.kiro_cli import _probe_ran, _sandboxed_probe  # noqa: PLC0415
+
+    result = _sandboxed_probe(mise, args, timeout_secs, env={**env, "MISE_QUIET": "1"})
+    if result is None or not _probe_ran(result) or result.returncode is None:
+        return None
+    return result.returncode, result.output
 
 
 def _pin_mise_dirs(target: MutableMapping[str, str], home: str) -> list[str]:

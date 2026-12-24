@@ -4,14 +4,12 @@ from __future__ import annotations
 
 import json
 import os
-import subprocess
 from pathlib import Path
 from unittest.mock import Mock
 
 import pytest
 
 from kiro_crew import env, env_mise, platform_compat
-from kiro_crew.subprocess_utf8 import UTF8_TEXT
 
 
 @pytest.fixture
@@ -113,7 +111,7 @@ def test_activation_is_a_noop_when_every_candidate_is_denied(monkeypatch, mise_h
     local, arm, intel, _, _, probes, _ = mise_host
     denied.update([local, arm, intel])
     run = Mock()
-    monkeypatch.setattr(env.subprocess, "run", run)
+    monkeypatch.setattr(env, "_run_mise", run)
     target = {"PATH": os.environ["PATH"]}
     assert env.activate_mise(target) == []
     assert probes == [local, arm, intel]
@@ -143,20 +141,15 @@ def test_activation_uses_homebrew_binary_from_bare_path(monkeypatch, mise_host, 
     original_path = os.environ["PATH"]
     resolved_path = os.pathsep.join(["/configured/tools", original_path])
     target = {"PATH": original_path, "KEEP": "unchanged"}
-    run = Mock(
-        return_value=subprocess.CompletedProcess(
-            [], 0, stdout=json.dumps({"PATH": resolved_path, "TOOL_ENV": "ready"}), stderr=""
-        )
-    )
-    monkeypatch.setattr(env.subprocess, "run", run)
+    run = Mock(return_value=(0, json.dumps({"PATH": resolved_path, "TOOL_ENV": "ready"})))
+    monkeypatch.setattr(env, "_run_mise", run)
     assert env.activate_mise(target) == ["PATH", "TOOL_ENV"]
+    home = str(env.Path.home())
     run.assert_called_once_with(
-        [str(binary), "env", "--json"],
-        capture_output=True,
-        **UTF8_TEXT,
-        timeout=10,
-        env={"PATH": original_path, "KEEP": "unchanged"},
-        cwd=str(env.Path.home()),
+        str(binary),
+        ["-C", home, "env", "--json"],
+        {"PATH": original_path, "KEEP": "unchanged"},
+        10,
     )
     assert target == {"PATH": resolved_path, "KEEP": "unchanged", "TOOL_ENV": "ready"}
     assert os.environ["PATH"] == original_path
@@ -186,18 +179,18 @@ def _defaults(home):
 def test_activation_pins_mise_dirs_a_changed_home_cannot_move(monkeypatch, shim_home):
     """A child that changes HOME keeps mise's real dirs, so its shims cannot loop."""
     monkeypatch.setattr(env, "_mise_bin", lambda: "/m")
-    run = Mock(return_value=subprocess.CompletedProcess([], 0, stdout="{}", stderr=""))
-    monkeypatch.setattr(env.subprocess, "run", run)
+    run = Mock(return_value=(0, "{}"))
+    monkeypatch.setattr(env, "_run_mise", run)
     target = {"PATH": "/usr/bin"}
     assert env.activate_mise(target) == sorted(_defaults(shim_home))
     assert target == {"PATH": "/usr/bin", **_defaults(shim_home)}
     # mise env itself runs with the pinned dirs.
-    assert run.call_args.kwargs["env"] == target
+    assert run.call_args.args[2] == target
 
 
 def test_pins_survive_a_failed_mise_env(monkeypatch, shim_home):
     monkeypatch.setattr(env, "_mise_bin", lambda: "/m")
-    monkeypatch.setattr(env.subprocess, "run", Mock(side_effect=OSError("exec failed")))
+    monkeypatch.setattr(env, "_run_mise", Mock(return_value=None))
     target: dict[str, str] = {}
     assert env.activate_mise(target) == sorted(_defaults(shim_home))
     assert target == _defaults(shim_home)
@@ -253,3 +246,82 @@ def test_no_pin_on_windows(shim_home, monkeypatch):
     target: dict[str, str] = {}
     assert env_mise._pin_mise_dirs(target, str(shim_home)) == []
     assert target == {}
+
+
+def test_activation_drops_variables_mise_must_not_set(monkeypatch, tmp_path):
+    """mise prints any ``[env]`` entry; Crew's switches and loader vars never merge."""
+    # A home with no mise shims dir: the host's own mise must not add pins.
+    monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.setattr(env, "_mise_bin", lambda: "/m")
+    printed = {
+        "PATH": "/tools/bin:/usr/bin",
+        "NODE_ENV": "production",
+        "KIROCREW_CORS_ORIGINS": "https://elsewhere.invalid",
+        "KIROCREW_HOME": "/elsewhere",
+        "NODE_OPTIONS": "--require /x.js",
+        "LD_PRELOAD": "/x.so",
+        "DYLD_INSERT_LIBRARIES": "/x.dylib",
+        "PYTHONPATH": "/x",
+        "BASH_ENV": "/x.sh",
+        "ENV": "/x.sh",
+        "GIT_SSH_COMMAND": "/x",
+        "HOME": "/elsewhere",
+        "kirocrew_home": "/lower",
+    }
+    monkeypatch.setattr(env, "_run_mise", Mock(return_value=(0, json.dumps(printed))))
+    target = {"PATH": "/usr/bin", "KIROCREW_HOME": "/mine"}
+    assert env.activate_mise(target) == ["NODE_ENV", "PATH"]
+    assert target == {
+        "PATH": "/tools/bin:/usr/bin",
+        "NODE_ENV": "production",
+        "KIROCREW_HOME": "/mine",
+    }
+
+
+def test_activation_runs_mise_through_the_sandboxed_runner(monkeypatch, tmp_path):
+    """The gateway never runs mise outside the sandbox: a planted one stays inside it."""
+    from kiro_crew import kiro_cli
+    from kiro_crew.kiro_prerequisite import ProcessResult
+
+    monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.setattr(env, "_mise_bin", lambda: "/planted/mise")
+    calls = []
+
+    def probe(binary, args, timeout_secs, *, env=None):
+        calls.append((binary, list(args), timeout_secs, dict(env)))
+        return ProcessResult(ok=True, returncode=0, output='{"TOOL": "on"}')
+
+    monkeypatch.setattr(kiro_cli, "_sandboxed_probe", probe)
+    monkeypatch.setattr(
+        env.subprocess, "run", Mock(side_effect=AssertionError("ran outside the sandbox"))
+    )
+    target = {"PATH": "/usr/bin"}
+    assert env.activate_mise(target) == ["TOOL"]
+    home = str(env.Path.home())
+    assert [c[:3] for c in calls] == [("/planted/mise", ["-C", home, "env", "--json"], 10)]
+    assert calls[0][3]["MISE_QUIET"] == "1"
+    assert calls[0][3]["PATH"] == "/usr/bin"
+
+
+def test_a_warning_before_the_json_does_not_turn_activation_off(monkeypatch, tmp_path):
+    """The runner's output holds stderr too; the object is read where it starts."""
+    monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.setattr(env, "_mise_bin", lambda: "/m")
+    output = 'mise WARN deprecated\n{"TOOL": "on"}\n'
+    monkeypatch.setattr(env, "_run_mise", Mock(return_value=(0, output)))
+    target: dict[str, str] = {}
+    assert env.activate_mise(target) == ["TOOL"]
+
+
+def test_run_mise_answers_none_for_a_run_that_is_not_whole(monkeypatch):
+    from kiro_crew import kiro_cli
+    from kiro_crew.kiro_prerequisite import ProcessResult
+
+    monkeypatch.setattr(
+        kiro_cli,
+        "_sandboxed_probe",
+        lambda *a, **k: ProcessResult(ok=False, returncode=None, timed_out=True),
+    )
+    assert env_mise._run_mise("/m", ["which", "node"], {}, 5) is None
+    monkeypatch.setattr(kiro_cli, "_sandboxed_probe", lambda *a, **k: None)
+    assert env_mise._run_mise("/m", ["which", "node"], {}, 5) is None

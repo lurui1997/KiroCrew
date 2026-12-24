@@ -57,7 +57,10 @@ logger = logging.getLogger("kiro_crew.sandbox")
 #: ``user.conf``, ``user.conf.d/``), the units of per-user packages, the session bus's
 #: activatable services, the desktop's autostart entries and the user manager's
 #: environment generator input, and the user ``systemd-tmpfiles`` rules (its user unit
-#: runs them at login, and a rule can write any file of the person's).
+#: runs them at login, and a rule can write any file of the person's). Also mise's
+#: config and state folders: the gateway runs ``mise env`` at every start and takes
+#: the variables its global config (and every config its trust list in the state
+#: folder names) sets (``env.activate_mise``).
 LINUX_RUN_LATER_DIRS = (
     ".config/systemd",
     ".local/share/systemd",
@@ -66,6 +69,8 @@ LINUX_RUN_LATER_DIRS = (
     ".config/environment.d",
     ".config/user-tmpfiles.d",
     ".local/share/user-tmpfiles.d",
+    ".config/mise",
+    ".local/state/mise",
 )
 
 #: ``$HOME``-relative files the X session or PAM reads at login, Linux only; sealed when
@@ -103,7 +108,11 @@ _ZSH_FILES = (".zshrc", ".zshenv", ".zprofile", ".zlogin", ".zlogout")
 START_FILE_TIERS = frozenset({"cc", "strict"})
 
 #: Which XDG variable replaces which ``$HOME``-relative prefix.
-_XDG_PREFIXES = ((".config/", "XDG_CONFIG_HOME"), (".local/share/", "XDG_DATA_HOME"))
+_XDG_PREFIXES = (
+    (".config/", "XDG_CONFIG_HOME"),
+    (".local/share/", "XDG_DATA_HOME"),
+    (".local/state/", "XDG_STATE_HOME"),
+)
 
 #: Which XDG search list stands beside which ``$HOME``-relative prefix.
 _XDG_DIRS_PREFIXES = ((".config/", "XDG_CONFIG_DIRS"), (".local/share/", "XDG_DATA_DIRS"))
@@ -151,6 +160,43 @@ def _xdg_spellings(home: str, env: Mapping[str, str]) -> list[str]:
         for rel in LINUX_RUN_LATER_DIRS
         if rel.startswith(prefix)
     ]
+
+
+#: The variables that move mise's config and state folders. The gateway keeps a value
+#: the person set (``env_mise._pin_mise_dirs``) and runs mise with it.
+_MISE_DIR_VARS = ("MISE_CONFIG_DIR", "MISE_STATE_DIR")
+
+
+def _mise_override_dirs(home: str, env: Mapping[str, str]) -> list[str]:
+    """Each absolute ``MISE_CONFIG_DIR`` / ``MISE_STATE_DIR`` in *env* inside the home.
+
+    The gateway's ``mise env`` reads these folders, not the defaults, when they are
+    set. One outside the home is not the sandboxed agent's to write, like an
+    ``XDG_*_DIRS`` entry outside it.
+    """
+    homes = list(dict.fromkeys((os.path.normpath(home), os.path.realpath(home))))
+    dirs: list[str] = []
+    for var in _MISE_DIR_VARS:
+        value = env.get(var, "")
+        if os.path.isabs(value) and _inside_any(os.path.normpath(value), homes):
+            dirs.append(os.path.normpath(value))
+    return dirs
+
+
+def _mise_state_dirs(home: str, env: Mapping[str, str]) -> list[str]:
+    """Every spelling of mise's state folder, each resolved one beside it."""
+    dirs = [os.path.join(home, ".local", "state", "mise")]
+    for var, leaf in (("XDG_STATE_HOME", "mise"), ("MISE_STATE_DIR", "")):
+        value = env.get(var, "")
+        if os.path.isabs(value):
+            dirs.append(os.path.join(value, leaf) if leaf else value)
+    spellings = [os.path.normpath(d) for d in dirs]
+    for spelling in tuple(spellings):
+        try:
+            spellings.append(os.path.realpath(spelling))
+        except (OSError, ValueError):  # pragma: no cover - defensive; never raises
+            pass
+    return list(dict.fromkeys(spellings))
 
 
 def _present_files(home: str, tier: str, *, namespace: bool, env: Mapping[str, str]) -> list[str]:
@@ -311,6 +357,7 @@ def _spellings(home: str, *, namespace: bool, env: Mapping[str, str], tier: str)
     if namespace:
         spellings = [os.path.join(home, rel) for rel in LINUX_RUN_LATER_DIRS]
         spellings += _xdg_spellings(home, env)
+        spellings += _mise_override_dirs(home, env)
     else:
         # No macOS folder: ``kirocrew service install`` writes its launchd plist to
         # ``~/Library/LaunchAgents`` from an agent shell (``service/macos.py``).
@@ -382,11 +429,24 @@ def materialize_run_later_dirs(home: str, env: Mapping[str, str] | None = None) 
         return created
     # Not on a host without Flatpak: its folders are not made for nothing.
     exports = FLATPAK_EXPORTS_SHARE[len(_FLATPAK_HOME) + 1 :]
-    chains = [(home, rel) for rel in LINUX_RUN_LATER_DIRS] + [
-        (flatpak, f"{exports}/{name}")
-        for flatpak in _flatpak_dirs(home, os.environ if env is None else env)
-        for name in _FLATPAK_CREATED
+    source = os.environ if env is None else env
+    # mise's own folders when the person moved them inside the home: the gateway's
+    # ``mise env`` reads those, so they are made for the seal like the defaults.
+    lexical_home = os.path.normpath(home)
+    moved = [
+        (home, os.path.relpath(path, lexical_home))
+        for path in _mise_override_dirs(home, source)
+        if _inside_any(path, [lexical_home]) and path != lexical_home
     ]
+    chains = (
+        [(home, rel) for rel in LINUX_RUN_LATER_DIRS]
+        + moved
+        + [
+            (flatpak, f"{exports}/{name}")
+            for flatpak in _flatpak_dirs(home, source)
+            for name in _FLATPAK_CREATED
+        ]
+    )
     for base, rel in chains:
         target = os.path.join(base, rel)
         try:
@@ -439,11 +499,17 @@ def run_later_link_folders(
     manager or the desktop follows the link when it loads a unit or an entry
     (``systemctl --user link``, a dotfiles manager). Returns :func:`link_folder_walk` of
     the sealed run-later folders, keeping a folder a link reaches when the caller could
-    change it. Never raises.
+    change it. mise's state folders are not walked: their trust list holds a link to
+    each folder the person trusted (``~/.local/state/mise/trusted-configs/home-* ->
+    $HOME``), and mise reads the link itself, not what it reaches, so walking it would
+    seal those whole folders. Never raises.
     """
+    unwalked = _mise_state_dirs(home, env)
     roots: list[str] = []
     for spelling in run_later_targets(home, namespace=namespace, env=env, tier=tier):
         try:
+            if _inside_any(spelling, unwalked):
+                continue
             if os.path.isdir(spelling) and not os.path.islink(spelling):
                 roots.append(spelling)
         except (OSError, ValueError):
