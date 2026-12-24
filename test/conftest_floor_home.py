@@ -22,6 +22,8 @@ import tempfile
 
 import pytest
 from conftest_floor_guards import floor_guard
+from real_data_home import account_home as _account_home
+from real_data_home import data_homes_under
 
 # ── how this run names the directories it leaves in the platform temp root ────
 #
@@ -95,23 +97,6 @@ def _tmp_root_prefix_for_run() -> str:
 # live data is rejected as a base rather than trusted.
 
 
-def _account_home() -> pathlib.Path:
-    """The account's home from the password database, ignoring ``HOME``.
-
-    A harness that fakes ``HOME`` moves ``Path.home()`` with it, but the live data
-    home stays where the account's real home is. Falls back to ``Path.home()`` where
-    there is no password database (Windows) or no entry for this uid.
-    """
-    if os.name != "nt":
-        try:
-            import pwd
-
-            return pathlib.Path(pwd.getpwuid(os.getuid()).pw_dir)
-        except (ImportError, KeyError, OSError):
-            pass
-    return pathlib.Path.home()
-
-
 def _home_is_faked() -> bool:
     """Whether ``HOME`` names a directory other than the account's real home."""
     try:
@@ -129,11 +114,7 @@ def _real_data_homes() -> "tuple[pathlib.Path, ...]":
     bases = [pathlib.Path.home()]
     if _home_is_faked():
         bases.append(_account_home())
-    return tuple(
-        base / leaf
-        for base in bases
-        for leaf in (pathlib.Path(".kiro", "crew"), pathlib.Path(".kirocrew"))
-    )
+    return tuple(home for base in bases for home in data_homes_under(base))
 
 
 _REAL_DATA_HOMES = _real_data_homes()

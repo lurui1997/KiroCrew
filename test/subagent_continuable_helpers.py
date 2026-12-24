@@ -11,6 +11,7 @@ import asyncio
 from unittest.mock import AsyncMock, MagicMock
 
 import pytest
+from real_data_home import refuse_real_home
 
 from kiro_crew.subagent import SubagentInfo, SubagentManager
 
@@ -125,6 +126,7 @@ def continuation_runtime(tmp_path, monkeypatch):
     monkeypatch.setattr("kiro_crew.config.loader.kiro_agents_dir", lambda: specs)
     monkeypatch.setattr(agent_state, "_state_path", lambda: home / "agent_model_state.json")
     monkeypatch.setattr("kiro_crew.session_map._KIRO_SESSIONS_DIR", native)
+    refuse_real_home()
     # Keep real V2 provisioning, ownership, delegation and binding checks.
     for name in ("worker", "member-parent"):
         (specs / f"{name}.json").write_text(

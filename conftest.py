@@ -269,6 +269,8 @@ def _load_floor_part(stem: str):
 
 # The guard runner both conftests' guard sets are built on; not a part of either.
 _load_floor_part("per_test_guards")
+# The live data homes, which test helpers also ask about without a conftest.
+_load_floor_part("real_data_home")
 for _stem in _FLOOR_PARTS:
     _load_floor_part(_stem)
 

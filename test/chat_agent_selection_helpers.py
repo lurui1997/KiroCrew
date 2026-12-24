@@ -13,6 +13,7 @@ from unittest.mock import AsyncMock, MagicMock
 from aiohttp.test_utils import TestClient, TestServer
 from chat_test_helpers import _make_app_with_agent_routes, _make_state, drain_background_tasks
 from dashboard_owner_helpers import as_owner
+from real_data_home import refuse_real_home
 
 from kiro_crew.agent_discovery import AgentInfo
 from kiro_crew.config.loader import KiroCrewConfig
@@ -80,6 +81,7 @@ def _turn_state(tmp_path, monkeypatch):
 
 
 async def _template_chat(tmp_path, monkeypatch, *, first_turn=True):
+    refuse_real_home()
     cfg = KiroCrewConfig.load()
     assert TEMPLATE not in cfg.agents
     cfg.save()

@@ -1659,6 +1659,14 @@ It also pins the other real host paths a test must not reach: the subagent regis
 running gateway sweeps stray entries there as orphans), the 610MB embedding-model
 download, and the agent-state sidecar.
 
+The floor holds only in a run that loads that `conftest.py`. A shared helper can also be
+imported by a file outside the checkout, a `--noconftest` run or a plain script, where
+`config.json` is the developer's live one. So a helper that calls `.save()` on a config or
+writes under `config_dir()`, `kiro_agents_dir()` or `mate_agents_dir()` calls
+`refuse_real_home()` from `test/real_data_home.py` before its first write. That module also
+owns the list of live data homes the floor uses. `test/test_real_data_home.py` fails a
+helper that writes without the call.
+
 It also carries the [Determinism contract](#determinism-contract-read-this-first)'s
 floors. Two of them act: `_kiro_crew_package_attr_floor` puts back every `kiro_crew.*`
 module, parent-package attribute and root-package global a test replaced, evicted or

@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 
 import pytest
+from real_data_home import refuse_real_home
 
 
 def turn_task_runner_off() -> None:
@@ -32,6 +33,7 @@ def _write_switch(on: bool) -> None:
     # load the config package for it (test_conftest_import_budget).
     from kiro_crew.config import loader
 
+    refuse_real_home()
     path = loader.config_path()  # looked up per call: a test may patch it
     path.parent.mkdir(parents=True, exist_ok=True)
     try:
