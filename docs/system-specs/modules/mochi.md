@@ -73,6 +73,8 @@ accessory for it: its Dock tile stays and an active app keeps activation
 shows the app in the Dock again, and while the app is active that hands activation to the
 Dock and takes it back a moment later.
 
+**The crop window lives for one capture.** The capture shortcut opens the crop window hidden, from the crew the pet shows, and registers it with `capture-trust.js` as a one-shot surface: its first trusted request unregisters it, so a second request is refused. The stream that one request returns lives as long as the window, so the app bounds the window, not the page: it closes when its page asks (`mochi-snip:close`), when it loses focus once shown, when the pet moves to another crew or the reconcile tears Mochi down, and `SNIP_LIFETIME_MS` (90 s) after it opened, whatever the page sent.
+
 **The pet page works in page pixels.** It loads from the dashboard's origin, so it
 renders at the dashboard's zoom. The shell converts these to page pixels at that
 zoom: the cursor and drag (`toPagePixels`), each display's bounds and work area in

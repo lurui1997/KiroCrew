@@ -34,6 +34,24 @@ const { registerCaptureSurface } = require("../capture-trust");
 let snipWin = null;
 
 /**
+ * How long a crop window may live, from open, whatever its page sends.
+ *
+ * Its page holds a live screen stream from its one granted capture until the
+ * window is gone, so the page must not decide how long that is. A real crop is
+ * the OS picker plus one drag; a window still up after this long is closed and
+ * the next shortcut press opens a fresh one.
+ */
+const SNIP_LIFETIME_MS = 90_000;
+
+/** Lifetime timer of the open window, or null once it closed. */
+let lifetimeTimer = null;
+
+function clearLifetimeTimer() {
+  if (lifetimeTimer !== null) clearTimeout(lifetimeTimer);
+  lifetimeTimer = null;
+}
+
+/**
  * Open the crop window, hidden, and load the crop entry.
  *
  * Returns the existing window when one is already up (the accelerator can fire
@@ -81,8 +99,10 @@ function openSnipWindow(baseUrl, token = "") {
 
   snipWin = win;
   // The crop surface is the window that actually calls getDisplayMedia, at the
-  // display's native resolution.
-  registerCaptureSurface(win.webContents, baseUrl);
+  // display's native resolution. One capture only: the page makes exactly one
+  // request right after it opens, and a window kept open (hidden, from a remote
+  // crew's page) must not keep taking whole-screen frames.
+  registerCaptureSurface(win.webContents, baseUrl, { once: true });
   win.loadURL(mochiPageUrl(baseUrl, "snip.html", token));
   // Above the pet (which is "screen-saver" too but created earlier); the crop
   // surface must be the topmost thing on screen while it is up.
@@ -90,9 +110,27 @@ function openSnipWindow(baseUrl, token = "") {
   // No Dock change: see the panel's call in panelWindow.js.
   win.setVisibleOnAllWorkspaces(true, { skipTransformProcessType: true });
 
-  win.on("closed", () => {
-    if (snipWin === win) snipWin = null;
+  // The surface is transparent, so a page that draws nothing leaves no visible
+  // window. Losing focus once shown (the user switches away) ends the crop, as
+  // Escape does.
+  win.on("blur", () => {
+    if (snipWin === win && win.isVisible()) closeSnipWindow();
   });
+
+  win.on("closed", () => {
+    if (snipWin === win) {
+      snipWin = null;
+      clearLifetimeTimer();
+    }
+  });
+
+  clearLifetimeTimer();
+  lifetimeTimer = setTimeout(() => {
+    lifetimeTimer = null;
+    if (snipWin === win) closeSnipWindow();
+  }, SNIP_LIFETIME_MS);
+  // Never hold the app open just for this timer.
+  lifetimeTimer.unref?.();
 
   return win;
 }
@@ -109,8 +147,12 @@ function showSnipWindow() {
   snipWin.focus();
 }
 
-/** Tear the crop surface down (completed, cancelled, or capture refused). */
+/**
+ * Tear the crop surface down: completed, cancelled, capture refused, focus
+ * lost, its lifetime over, or the pet moved to another crew or was turned off.
+ */
 function closeSnipWindow() {
+  clearLifetimeTimer();
   if (snipWin === null || snipWin.isDestroyed()) {
     snipWin = null;
     return;
