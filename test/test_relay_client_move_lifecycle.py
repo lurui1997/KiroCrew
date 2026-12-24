@@ -8,6 +8,7 @@ and a loop that fails leaves no connection serving behind it.
 from __future__ import annotations
 
 import asyncio
+from types import SimpleNamespace
 from typing import Dict, List
 
 import pytest
@@ -27,9 +28,12 @@ from relay_client_helpers import (
     valid_message,
 )
 
-from kiro_crew.relay_client.client import STATE_CONNECTED, STATE_ERROR
+from kiro_crew.relay_client.client import STATE_CONNECTED, STATE_ERROR, STATE_RECONNECTING
 from kiro_crew.relay_client.connection import HostConnection, RelayTimings
+from kiro_crew.relay_client.services import host_credential
 from kiro_crew.relay_client.token_source import HostCredential
+from kiro_crew.slack import web_api
+from kiro_crew.slack.relay_inbound import install_relay_route
 from kiro_crew.testing.wait import async_wait_until, await_until
 
 pytestmark = pytest.mark.asyncio
@@ -177,6 +181,74 @@ async def test_a_stop_during_a_moves_token_fetch_never_dials_the_replacement() -
         assert not client.running and not client._live
 
 
+async def test_slack_calls_are_refused_while_no_relay_connection_serves() -> None:
+    orch = SimpleNamespace(
+        _slack_relay_door=SimpleNamespace(workspace_ok=True, last_channel="C0CHAN")
+    )
+    install_relay_route(orch)  # type: ignore[arg-type]
+    route = web_api._route
+    assert route is not None
+
+    def refusal() -> str:
+        return web_api._relay_call(
+            route,
+            "chat.postMessage",
+            files=None,
+            auth=None,
+            data={"channel": "C0CHAN", "text": "hi"},
+            params=None,
+            json=None,
+        )[0]
+
+    # Names the answer door's zone. Only handed down a live connection, never
+    # dialled: every dial still asks the source, which names the loopback relay.
+    door = HostCredential(
+        TOKEN,
+        host_url="wss://host-abc.relay.example/v1/host",
+        crew_kind="personal",
+        owner_user_id=OWNER,
+    )
+    async with FakeRelay() as relay, FakeCrew() as crew:
+        client, source, ingress = make_client(relay, crew, sleep=RecordingSleep())
+        await client.start()
+        try:
+            assert refusal() == web_api.RELAY_NOT_CONNECTED
+            leg = await relay.next_leg()
+            await leg.handshake()
+            await async_wait_until(lambda: client.state == STATE_CONNECTED)
+            assert source._callback is not None
+            await source._callback(door)
+            assert refusal() == ""
+
+            # The connection drops with no close frame and every redial fails.
+            relay.reachable = False
+            leg.abort()
+            await async_wait_until(lambda: client.state == STATE_RECONNECTING)
+            assert not client.relay_connected()
+            assert host_credential() is None
+            assert refusal() == web_api.RELAY_NOT_CONNECTED
+
+            # The next ready records a credential again.
+            relay.reachable = True
+            again = await relay.next_leg()
+            assert host_credential() is None
+            await again.handshake()
+            await async_wait_until(lambda: client.state == STATE_CONNECTED)
+            assert host_credential() is not None
+            await source._callback(door)
+            assert refusal() == ""
+
+            stopping = asyncio.ensure_future(client.stop())
+            await asyncio.sleep(0)  # the stop runs up to its wait for the closes
+            assert not stopping.done()
+            assert refusal() == web_api.RELAY_NOT_CONNECTED
+            await await_until(stopping, what="the relay client to stop")
+            assert host_credential() is None
+            assert refusal() == web_api.RELAY_NOT_CONNECTED
+        finally:
+            await stop(client, ingress)
+
+
 async def test_a_loop_that_fails_closes_its_connections_and_unbinds_first() -> None:
     async with FakeRelay() as relay, FakeCrew() as crew:
         client, source, ingress = make_client(relay, crew, sleep=RecordingSleep())
@@ -210,6 +282,7 @@ async def test_a_loop_that_fails_closes_its_connections_and_unbinds_first() -> N
             assert seen_at_error[0] == (set(), None)
             assert client.snapshot()["error"] == "relay client failed: OverflowError"
             assert not client.relay_connected()
+            assert host_credential() is None
             assert await leg.wait_closed() == 1001
             assert relay.dials == 1
         finally:

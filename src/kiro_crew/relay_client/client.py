@@ -36,6 +36,7 @@ from kiro_crew.relay_client.protocol import (
     CLOSE_GOING_AWAY,
     crew_origin,
 )
+from kiro_crew.relay_client.services import note_host_credential
 from kiro_crew.relay_client.token_source import (
     HOST_TOKEN_NOT_ISSUED_YET,
     HostCredential,
@@ -220,6 +221,8 @@ class RelayClient:
         own tunnel stop budget and the provider still closes what comes after it.
         """
         self._stopping.set()
+        # Before the close handshakes, which can take the whole budget.
+        note_host_credential(None)
         self._tokens.on_new_token(None)
         self._tokens.track_relay(None)
         closes = [asyncio.ensure_future(conn.close(code)) for conn in list(self._live)]
@@ -400,7 +403,12 @@ class RelayClient:
         self._unbind()
 
     def _unbind(self) -> None:
-        """Stop the dashboard honouring hand-offs once no connection serves them."""
+        """Stop the dashboard honouring hand-offs once no connection serves them.
+
+        The host credential goes too: a source's answers (Slack's) are refused
+        locally until the next ``ready`` records one.
+        """
+        note_host_credential(None)
         try:
             self._ingress.unbind_host()
         except Exception:

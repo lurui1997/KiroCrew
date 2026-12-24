@@ -42,7 +42,7 @@ _host_credential: Optional[HostCredential] = None
 
 
 def note_host_credential(credential: Optional[HostCredential]) -> None:
-    """Record the host credential of the connection that is serving now."""
+    """Record the serving connection's host credential, or ``None`` once none serves."""
     global _host_credential
     _host_credential = credential
 
@@ -52,7 +52,8 @@ def host_credential() -> Optional[HostCredential]:
 
     A source's answers go to the relay's own door for it (Slack's ``/api/``), on
     the host token, so a Crew that holds a source's events needs no token of the
-    source's own. ``None`` before the first connection is ready.
+    source's own. ``None`` while no connection serves: before the first ``ready``,
+    between a lost connection and the next one's ``ready``, and after a stop.
     """
     return _host_credential
 
