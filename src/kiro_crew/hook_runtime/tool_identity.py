@@ -49,10 +49,12 @@ if TYPE_CHECKING:
         as_spec_denied_grant,
         computer_use_action_classes,
         computer_use_action_from_title,
+        deepseek_policy_alias,
         logger,
         mcp_title_to_ref,
         policy_aliases,
         security,
+        sensitive_path_refusal,
         target_paths,
     )
 
@@ -685,19 +687,156 @@ def _is_host_file_read_builtin_call(
     return _every_operation_names_a_path(raw_params) and _builtin_paths_proven(raw_params)
 
 
-def _builtin_paths_proven(raw_params: Mapping) -> bool:
+def _builtin_paths_proven(
+    raw_params: Mapping, base_dir: str = "", *, default: bool = False
+) -> bool:
     """Whether a host file built-in's paths name what it reads for the gate as well.
 
     At least one path argument, the scan not truncated, and every path anchored
     (:func:`_search_root_anchored`) with no sensitive location below it
     (``security.path_contains_sensitive``, which counts a stall as one).
+
+    With an absolute *base_dir*, the session's folder the harness resolves a relative
+    path against, a relative path is judged joined to it, and with *default* a call that
+    names no path is judged at it, as a search with no root walks that folder.
     """
     paths = target_paths(raw_params)
-    if paths.truncated or not paths:
+    if paths.truncated:
         return False
-    return all(
-        _search_root_anchored(path) and not security.path_contains_sensitive(path) for path in paths
+    base = base_dir if os.path.isabs(base_dir) else ""
+
+    def joined(path: str) -> str:
+        expanded = os.path.expanduser(path)
+        if not base or os.path.expandvars(path) != path or os.path.isabs(expanded):
+            return path
+        return os.path.join(base, expanded)  # not normpath'd: a link before ``..`` is resolved
+
+    roots = [joined(path) for path in paths] or ([base] if default and base else [])
+    return bool(roots) and all(
+        _search_root_anchored(root) and not security.path_contains_sensitive(root) for root in roots
     )
+
+
+def read_only_builtin_paths_proven(call: ToolCall) -> bool:
+    """Whether a read built-in on a READ_ONLY turn reads only what the gate judged.
+
+    The ``classifier_only`` row approves a host, claude or DeepSeek read built-in with no
+    approver behind it, so a file built-in's arguments must pass
+    :func:`_builtin_paths_proven` there, joined to the session's folder: a search or a
+    directory read walks below its root, so ``grep`` at ``~`` reads ``~/.ssh`` while its
+    root names no credential. A search that names no root is judged at the session's
+    folder; a file read must name every target under a scanned key (no Image read). A glob
+    pattern may not climb with ``..``, and one that starts its own root (absolute or ``~``)
+    is judged at its literal prefix too. ``web_fetch`` and ``web_search`` name no file.
+    """
+    names = {
+        call.mcp_tool,
+        _host_builtin_alias(call.mcp_tool, call.mcp_server),
+        call.harness_builtin_tool,
+        deepseek_policy_alias(call.deepseek_tool_name),
+    }
+    if call.kas_builtin_ids:
+        names.update(policy_aliases(call.mcp_tool))
+    if not names & (_HOST_SEARCH_BUILTIN_TOOLS | {"fs_read"}):
+        return True
+    params = call.raw_params
+    if not isinstance(params, Mapping):
+        return False
+    if "fs_read" in names and not _every_operation_names_a_path(params):
+        return False
+    pattern = params.get("pattern") if "glob" in names else None
+    if pattern is not None:
+        if not isinstance(pattern, str) or ".." in re.split(r"[\\/]", pattern):
+            return False
+        if _glob_pattern_leaves_root(pattern):
+            prefix = re.split(r"[*?[{]", pattern, maxsplit=1)[0]
+            root = prefix if prefix == pattern else os.path.dirname(prefix)
+            if not _builtin_paths_proven({"path": root}):
+                return False
+            if engine_path_refusal(root, call.session_cwd) is not None:
+                return False  # a root inside a protected folder contains none
+    return _builtin_paths_proven(params, call.session_cwd, default="fs_read" not in names)
+
+
+def engine_path_refusal(path: str, session_cwd: str) -> str | None:
+    """The sensitive-path keystone for a path a harness opens in its OWN process.
+
+    A harness resolves a relative path against the session's folder
+    (``ToolCall.session_cwd``), not the gateway's, so the keystone judges it joined
+    there, and as the gateway reads it too, so no spelling refused before passes now.
+    A spelling that names the opening process (:func:`_names_opening_process`) is
+    refused as written: the gateway would resolve it against itself.
+    """
+    base = session_cwd if os.path.isabs(session_cwd) else ""
+    if _names_opening_process(path, base):
+        return f"Blocked: access to sensitive path: {path}"
+    refusal = sensitive_path_refusal(path, base) if base else None
+    if refusal is None and (not base or not os.path.isabs(os.path.expanduser(path))):
+        refusal = sensitive_path_refusal(path)
+    on_drive = _on_session_drive(path, base) if refusal is None else ""
+    if on_drive:
+        refusal = sensitive_path_refusal(on_drive)
+    return refusal
+
+
+def _on_session_drive(path: str, base: str, pathmod: Any = os.path) -> str:
+    """*path* on *base*'s drive when Windows reads it there, else ``""``.
+
+    ``\\x`` (rooted, no drive) names a folder on each process's current drive: the
+    harness's is the session's, the gateway's may be another, and ``isabs`` reads it
+    as absolute, so it is not joined to the session folder. ``pathmod`` is
+    ``os.path``; a test passes ``ntpath`` to read a path the Windows way on any host.
+    """
+    if pathmod.__name__ != "ntpath" or not base:
+        return ""
+    drive = pathmod.splitdrive(base)[0]
+    expanded = pathmod.expanduser(path)
+    if not drive or pathmod.splitdrive(expanded)[0] or expanded[:1] not in ("\\", "/"):
+        return ""
+    return drive + expanded
+
+
+def _names_opening_process(path: str, base_dir: str = "") -> bool:
+    """Whether *path* names whichever process opens it, on a POSIX gateway.
+
+    ``/proc/self``, ``/proc/thread-self``, a ``/proc/<pid>`` folder, ``/dev/fd`` and
+    ``/dev/std{in,out,err}``. The gateway resolves ``/proc/self/cwd`` to its own folder
+    while a harness opening the same string reads its session's folder, so
+    ``/proc/self/cwd/../.aws/credentials`` passed the keystone and read the credential.
+    ``/proc/<pid>`` is included because a sandboxed harness can run in its own pid
+    namespace. Lexical, after ``$VAR`` and ``~`` expansion and joining a relative path
+    to *base_dir*, and judged at every component in order: a ``..`` after
+    ``/proc/self/cwd`` climbs from the opener's folder, so a later ``..`` must not
+    erase the prefix before it is seen. A ``..`` below any ``/proc`` entry is refused
+    too: entries such as ``/proc/net`` and ``/proc/mounts`` are links into ``self``,
+    which the opener's kernel follows before it applies the ``..``.
+    shortcut: a symlink whose target is such a spelling is still resolved in the
+    gateway; refuse on the resolved forms too if a file tool can be pointed at one.
+    """
+    if os.name == "nt":
+        return False
+    expanded = os.path.expanduser(os.path.expandvars(path))
+    if base_dir and not os.path.isabs(expanded):
+        expanded = os.path.join(base_dir, expanded)
+    if not os.path.isabs(expanded):
+        return False
+    parts: list[str] = []
+    for part in expanded.split("/"):
+        if part in ("", "."):
+            continue
+        if part == "..":
+            if parts[:1] == ["proc"] and len(parts) > 1:
+                return True  # a /proc entry can be a link into self (``/proc/net``)
+            if parts:
+                parts.pop()
+            continue
+        parts.append(part)
+        if len(parts) == 2 and (
+            (parts[0] == "proc" and re.fullmatch(r"self|thread-self|\d+", parts[1]))
+            or (parts[0] == "dev" and parts[1] in ("fd", "stdin", "stdout", "stderr"))
+        ):
+            return True
+    return False
 
 
 def _search_root_anchored(path: str, pathmod: Any = os.path) -> bool:
