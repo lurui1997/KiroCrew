@@ -16,6 +16,7 @@ daemon thread ends that blocked deploy once the launch is cancelled.
 
 from __future__ import annotations
 
+import contextlib
 import logging
 import subprocess
 import threading
@@ -36,6 +37,9 @@ _PROGRESS_POLL_S = 12.0
 # How often a provision checks for a cancel while ``aws cloudformation deploy`` waits.
 _CANCEL_POLL_S = 1.0
 
+# How long a cancelled deploy's head gets to reap its ended child and exit.
+_HEAD_EXIT_S = 5.0
+
 #: The provision sub-steps, reported through ``provision(on_progress=...)``. The
 #: stack events cannot tell the on-box install from the crew starting, so there
 #: is no third one.
@@ -48,6 +52,24 @@ SUBSTEP_INSTALLING = "Installing Kiro Crew on the instance…"
 _SIGNIN_ATTEMPTS = 30
 
 
+def _end_children_then_head(proc: subprocess.Popen[Any]) -> None:
+    """End a POSIX deploy's children, let the head reap them, then end what is left.
+
+    A head that dies first leaves the CLI to PID 1, which in a container may never
+    reap it. By pid, never by group: the deploy shares the gateway's own group.
+    """
+    # A failed read or a head that outlives the wait is left to the tree stop below.
+    with contextlib.suppress(Exception):
+        children = list(reversed(platform_compat.pinned_descendants(proc.pid) or []))
+        if children:
+            platform_compat.terminate_pids_pinned(children)
+            # Without a pidfd the call above signals nothing.
+            for pid, start_id in children:
+                platform_compat._signal_pinned_pid(pid, start_id, platform_compat.SIGKILL)
+            proc.wait(timeout=_HEAD_EXIT_S)
+    platform_compat.terminate_popen_tree_pinned(proc)
+
+
 def _end_deploy_on_cancel(
     cancelled: Callable[[], bool],
 ) -> tuple[Callable[[subprocess.Popen[Any]], None], Callable[[], None]]:
@@ -55,13 +77,13 @@ def _end_deploy_on_cancel(
 
     ``aws cloudformation deploy`` blocks until the stack is healthy, minutes after
     the owner cancelled, and the launch acts on a cancel only once ``provision``
-    returns. Once *cancelled* answers True, the watch ends the processes under the
-    deploy, each pinned to its start identity, and then the deploy itself: the
-    sandbox launcher forks the CLI, and that child holds the pipes ``run_aws``
-    reads until they close. The deploy then fails at once, so the launch's cancel
-    path deletes the stack while AWS is still creating it. The watch runs until
-    stopped, so each later spawn the sink is handed (``run_aws`` starting a refused
-    launch once more) is ended too.
+    returns. Once *cancelled* answers True, the watch ends the deploy and every
+    process under it: the CLI can be a child of the head (the Linux sandbox launcher
+    forks it, and ``cmd.exe`` runs ``aws.cmd``), and that child holds the pipes
+    ``run_aws`` reads until they close. The deploy then fails at once, so the
+    launch's cancel path deletes the stack while AWS is still creating it. The watch
+    runs until stopped, so each later spawn the sink is handed (``run_aws`` starting
+    a refused launch once more) is ended too.
     """
     procs: list[subprocess.Popen[Any]] = []
     stop = threading.Event()
@@ -71,12 +93,10 @@ def _end_deploy_on_cancel(
             proc = procs[-1] if procs else None
             if proc is None or proc.poll() is not None or not cancelled():
                 continue
-            # Listed before the launcher dies: its children would lose the link to it.
-            tree = reversed(platform_compat.process_descendants(proc.pid))
-            platform_compat.terminate_pids_pinned(
-                [(pid, platform_compat.get_process_start_id(pid) or "") for pid in tree]
-            )
-            proc.kill()
+            if platform_compat.IS_POSIX:
+                _end_children_then_head(proc)
+            else:
+                platform_compat.kill_popen_tree(proc)
 
     threading.Thread(target=watch, name="launch-deploy-cancel", daemon=True).start()
     return procs.append, stop.set
