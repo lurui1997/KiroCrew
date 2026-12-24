@@ -2,7 +2,7 @@ import { useEffect, useId, useMemo, useRef, useState } from 'react'
 import { useQuery } from '@tanstack/react-query'
 import { Check, Zap } from 'lucide-react'
 import { api } from '../api/client'
-import { ApiError } from '../api/apiError'
+import { ApiError, apiErrorCode } from '../api/apiError'
 import { Btn, Input, SendBtn } from './ui'
 import { SettingsToggle } from './settings'
 import AgentSelector, { crewDisplayName, type KiroCrewAgent } from './AgentSelector'
@@ -76,6 +76,30 @@ export function jobKindOf(job?: CronJob): JobKind {
   if (job?.script) return 'script'
   if (job?.command) return 'command'
   return 'message'
+}
+
+/** The form's own label for the field each refusal code of the cron routes names.
+ *  `invalid_at_time` is left out: its text can say the zone's clocks skip the picked
+ *  time, which "too long or not valid" would hide. */
+const REFUSED_FIELD_LABELS: Record<string, () => string> = {
+  invalid_name: () => i18nT('components.jobForm.name'),
+  invalid_message: () => i18nT('components.jobForm.message'),
+  invalid_schedule: () => i18nT('components.jobForm.schedule'),
+  invalid_cron_expression: () => i18nT('components.jobForm.cron_expression'),
+  invalid_channel: () => i18nT('components.jobForm.channel_id'),
+  invalid_timezone: () => i18nT('components.jobForm.timezone'),
+  invalid_agent: () => i18nT('components.jobForm.agent'),
+  invalid_model: () => i18nT('components.jobForm.model'),
+}
+
+/** The localized sentence for a refusal that names one field by its `code`;
+ *  null for any other failure, which the caller words. */
+function fieldRefusalText(e: unknown): string | null {
+  const code = apiErrorCode(e)
+  if (code === 'at_in_past') return i18nT('components.jobForm.run_time_in_past')
+  if (code === 'at_out_of_range') return i18nT('components.jobForm.run_time_out_of_range')
+  const label = REFUSED_FIELD_LABELS[code]
+  return label ? i18nT('components.jobForm.field_refused', { field: label() }) : null
 }
 
 /** Highest auto-pause and alert-after limit the backend accepts (`_AUTO_PAUSE_MAX`). */
@@ -825,7 +849,7 @@ export default function JobForm({ job, prefill, agents, defaultAgent, rosterFail
       const res = job
         ? await api.updateCron(job.id, body)
         : await api.createCron(body).catch((e: unknown) => ({
-          error: e instanceof Error ? e.message : String(e),
+          error: fieldRefusalText(e) ?? (e instanceof Error ? e.message : String(e)),
           errorConfirmed: e instanceof ApiError && e.status >= 400 && e.status < 500,
         }))
       if (res.error) {
@@ -845,12 +869,13 @@ export default function JobForm({ job, prefill, agents, defaultAgent, rosterFail
       setSaving(false)
       onSaved()
     } catch (e: unknown) {
-      const msg = i18nT('components.jobForm.failed_to_save')
+      const refusal = fieldRefusalText(e)
+      const msg = refusal ?? i18nT('components.jobForm.failed_to_save')
       // Reached only when the call threw past the inner handler. Same rule as
       // above: a 4xx is the server deciding, a 5xx or a transport failure is not.
       const decided = e instanceof ApiError && e.status >= 400 && e.status < 500
       // The host shows this after the form is gone, so it gets the server's reason.
-      setError(msg); onSubmitError?.(e instanceof Error ? e.message : msg, decided, f.name); setSaving(false)
+      setError(msg); onSubmitError?.(refusal ?? (e instanceof Error ? e.message : msg), decided, f.name); setSaving(false)
     }
   }
 
