@@ -3775,6 +3775,16 @@ export const SETTINGS_REGISTRY: SettingEntry[] =
     "settingId": "display.show-tray-icon"
   },
   {
+    "id": "general.start-in-focus-mode",
+    "label": "Start in Focus Mode",
+    "labelKey": "pages.settings.displayPanel.focus_mode_default",
+    "hint": "Opens the dashboard in Focus mode, with the top bar and nav rail hidden until you move the pointer to the window edge. The shortcut or the top bar button still turns it off until the next reload. Takes effect the next time the dashboard opens. Not on a phone or a touch screen.",
+    "tab": "general",
+    "type": "toggle",
+    "occurrence": 1,
+    "configKey": "dashboard.focus_mode_default"
+  },
+  {
     "id": "general.touch-screen-layout",
     "label": "Touch screen layout",
     "labelKey": "pages.settings.displayPanel.touch_layout",
