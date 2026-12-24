@@ -23,7 +23,7 @@ from contextlib import contextmanager
 from pathlib import Path
 
 from kiro_crew import platform_compat
-from kiro_crew.atomic_write import atomic_write, retry_read_sharing_window
+from kiro_crew.atomic_write import append_line, atomic_write, retry_read_sharing_window
 from kiro_crew.config.paths import config_dir
 from kiro_crew.owner_only_files import ensure_directory, owner_only_opener_for
 from kiro_crew.runtime_ownership import PidRefcount
@@ -274,8 +274,16 @@ def _track_session_pid(pid: int, start_token: str | None = None) -> None:
                 if not _rewrite_pid_file(path, "\n".join(kept) + "\n"):
                     raise OSError(f"could not record root PID {pid} in {path}")
                 return
-        with open(path, "a", encoding="utf-8", opener=owner_only_opener_for(path)) as f:
-            f.write(f"{entry}\n")
+        _append_pid_entry(path, entry)
+
+
+def _append_pid_entry(path: Path, entry: str) -> None:
+    """Append one line to a tracking file; the caller holds that file's lock.
+
+    A refused append raises and leaves no part of its line behind: a fragment would
+    be glued to the next root's entry, which no reader could then parse.
+    """
+    append_line(path, entry, opener=owner_only_opener_for(path))
 
 
 @contextmanager
@@ -600,8 +608,7 @@ def _track_pid(pid: int) -> None:
     with _pid_file_lock():
         path = _pid_file_path()
         ensure_directory(path.parent)
-        with open(path, "a", encoding="utf-8", opener=owner_only_opener_for(path)) as f:
-            f.write(f"{pid}\n")
+        _append_pid_entry(path, str(pid))
 
 
 def _track_child_pids(pids: Mapping[int, object], parent_pid: int = 0) -> None:
@@ -619,15 +626,15 @@ def _track_child_pids(pids: Mapping[int, object], parent_pid: int = 0) -> None:
         path = _pid_file_path()
         ensure_directory(path.parent)
         existing = set(_read_pid_file_text(path).splitlines()) if path.exists() else set()
-        with open(path, "a", encoding="utf-8", opener=owner_only_opener_for(path)) as f:
-            for pid in pids:
-                key = f"{pid}:{parent_pid}"
-                if any(e == key or e.startswith(key + ":") for e in existing):
-                    continue
-                token = _recorded_start_token(pids[pid])
-                entry = f"{key}:{token}" if token else key
-                f.write(f"{entry}\n")
-                existing.add(entry)
+        for pid in pids:
+            key = f"{pid}:{parent_pid}"
+            if any(e == key or e.startswith(key + ":") for e in existing):
+                continue
+            token = _recorded_start_token(pids[pid])
+            entry = f"{key}:{token}" if token else key
+            # One append per child: when the disk fills, the children that fit stay recorded.
+            _append_pid_entry(path, entry)
+            existing.add(entry)
 
 
 def _recorded_start_token(record: object) -> str | None:
