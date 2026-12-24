@@ -204,6 +204,7 @@ if TYPE_CHECKING:  # every owner-defined name in _EXPORTS, for type checkers and
 
 if TYPE_CHECKING:  # names it serves from outside the family, from their homes
     import asyncio  # noqa: F401
+    import errno  # noqa: F401
     import hashlib  # noqa: F401
     import inspect  # noqa: F401
     import json  # noqa: F401
@@ -346,6 +347,9 @@ if TYPE_CHECKING:  # names it serves from outside the family, from their homes
     from kiro_crew.mcp_utils import (  # noqa: F401
         without_mcp_refs,
     )
+    from kiro_crew.pinned_fs_primitives import (  # noqa: F401
+        fd_real_path,
+    )
     from kiro_crew.platform.governance import (  # noqa: F401
         may_skip_gate_now,
         strip_ungoverned_auto_approve,
@@ -359,6 +363,9 @@ if TYPE_CHECKING:  # names it serves from outside the family, from their homes
     from kiro_crew.session_map import (  # noqa: F401
         SUPPRESS_REPLAY_FLAG,
         SessionMap,
+    )
+    from kiro_crew.skills_builtin_provenance import (  # noqa: F401
+        _APP_SKILL_COPY_MARKER,
     )
     from kiro_crew.user_json import (  # noqa: F401
         loads_mcp_config,

@@ -42,6 +42,12 @@ logger = logging.getLogger("kiro_crew.skills")
 # what later runs compare against before destroying the destination.
 _PROVENANCE_MARKER = ".builtin-skill-provenance"
 
+# Empty file in an app skill that registration COPIED into the skills dir because
+# the data home's filesystem holds no links (FAT or exFAT on Linux). It names the
+# folder as the app's, so deregistration may remove it and the catalog does not
+# count it as the user's. Writer: ``apps/bridges_skills._copy_app_skill``.
+_APP_SKILL_COPY_MARKER = ".app-skill-copy"
+
 # Version prefix on the marker content ("<format>:<fingerprint>"). Bump this
 # whenever the fingerprint encoding changes (new entry kinds, mode bits, hash
 # input layout): a marker in any other format is unparseable rather than
