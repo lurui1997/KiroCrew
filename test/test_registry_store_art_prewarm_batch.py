@@ -790,7 +790,7 @@ class TestBoundedPostBudgetCleanup:
                 raise
             return True
 
-        from kiro_crew.apps.registry_pipeline import store_art
+        from kiro_crew.apps.registry_pipeline import prewarm_batch
 
         class _WaitSpy:
             """``asyncio`` for the prewarm's owner, recording each ``asyncio.wait``
@@ -814,7 +814,7 @@ class TestBoundedPostBudgetCleanup:
         monkeypatch.setattr(reg_mod, "_fetch_owner_tier_store_assets", _fetch)
         monkeypatch.setattr(reg_mod, "_PREWARM_BATCH_BUDGET", batch_budget)
         monkeypatch.setattr(reg_mod, "_PREWARM_CLEANUP_BUDGET", cleanup_budget)
-        monkeypatch.setattr(store_art, "asyncio", spy)
+        monkeypatch.setattr(prewarm_batch, "asyncio", spy)
         entry = _entry()
         # Everything from the first ``await`` to the last assertion that precedes the
         # release runs under ``try/finally``: the fake cleanup parks a default-executor
@@ -844,9 +844,10 @@ class TestBoundedPostBudgetCleanup:
 
             assert fetched == 0
             assert cleanup_began.is_set(), "the batch budget never cancelled the row"
-            # The batch phase waits the batch budget and the cleanup phase the cleanup
+            # The listing waits out a budget no longer than its own wait (None), the
+            # batch phase waits the batch budget and the cleanup phase the cleanup
             # budget, each read from its own constant.
-            assert spy.timeouts == [batch_budget, cleanup_budget], (
+            assert spy.timeouts == [None, batch_budget, cleanup_budget], (
                 "expected waits bounded by the batch then the cleanup budget, "
                 f"got {spy.timeouts}"
             )
