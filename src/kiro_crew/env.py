@@ -15,7 +15,7 @@ import subprocess
 import sys
 import sysconfig
 import threading
-from collections.abc import Iterable, MutableMapping, Sequence
+from collections.abc import Callable, Iterable, MutableMapping, Sequence
 from pathlib import Path
 
 from kiro_crew import env_node_pins, env_node_windows, env_own_kirocrew, env_wsl, platform_compat
@@ -671,7 +671,31 @@ def _homebrew_keg_node_bin_dirs() -> list[str]:
         return []
 
 
-@functools.lru_cache(maxsize=1)
+class _ScanSnapshot:
+    """``lru_cache(maxsize=1)`` for a scan, plus a refresh that never empties it.
+
+    The entry is replaced in one assignment, so a reader during :meth:`refresh`
+    gets the previous scan or the new one and never runs the scan itself.
+    """
+
+    def __init__(self, scan: Callable[..., tuple[str, ...]]) -> None:
+        self._scan = scan
+        self._entry: tuple[tuple[object, ...], tuple[str, ...]] | None = None
+
+    def __call__(self, *key: object) -> tuple[str, ...]:
+        entry = self._entry
+        return entry[1] if entry is not None and entry[0] == key else self.refresh(*key)
+
+    def refresh(self, *key: object) -> tuple[str, ...]:
+        dirs = self._scan(*key)
+        self._entry = (key, dirs)
+        return dirs
+
+    def cache_clear(self) -> None:
+        self._entry = None
+
+
+@_ScanSnapshot
 def _node_all_bin_dirs(
     home: str, mise_data: tuple[str, ...], xdg_config: str, windows_globs: tuple[str, ...] = ()
 ) -> tuple[str, ...]:
@@ -712,13 +736,27 @@ def node_all_bin_dirs() -> tuple[str, ...]:
     dir is searched, ``node`` or not (policy in :func:`_manager_version_bin_dirs`).
     Best version first within each root (:func:`_node_version_key`).
 
-    Cached via :func:`_node_all_bin_dirs`: the glob must run once, since
+    Cached via :func:`_node_all_bin_dirs`: the glob must not run per call, since
     repeating it risks a GIL-contention wedge. A version installed later needs a
-    restart or ``_node_all_bin_dirs.cache_clear()``.
+    restart or :func:`rescan_node_all_bin_dirs`.
     """
+    return _node_all_bin_dirs(*_node_all_bin_dirs_key())
+
+
+def _node_all_bin_dirs_key() -> tuple[str, tuple[str, ...], str, tuple[str, ...]]:
+    """This account's arguments to :func:`_node_all_bin_dirs`."""
     home = os.path.expanduser("~")
-    windows_globs = _windows_globs(home)
-    return _node_all_bin_dirs(home, mise_data_dirs(home), _xdg_config_dir(home), windows_globs)
+    return home, mise_data_dirs(home), _xdg_config_dir(home), _windows_globs(home)
+
+
+def rescan_node_all_bin_dirs() -> None:
+    """Pick up a Node version installed since :func:`node_all_bin_dirs` first scanned.
+
+    For one explicit user action (the agent card's "Check again"), never a poll.
+    Blocking filesystem work: run it in a worker thread. The remembered list keeps
+    answering event-loop callers until the new one replaces it.
+    """
+    _node_all_bin_dirs.refresh(*_node_all_bin_dirs_key())
 
 
 def node_augmented_path(base_path: str = "") -> str:
@@ -1008,11 +1046,13 @@ def augmented_path(base_path: str = "", *, home: str | None = None) -> str:
 
     The interpreter's own dir and its console-scripts dir (they differ only on
     the Windows desktop backend, ``python.exe`` at the root and scripts in
-    ``Scripts\\``) are appended LAST so the ``kirocrew`` wrappers and bundled
-    ``uv`` resolve on a Windows gateway. Last, not first: that dir also holds
-    ``python``/``pip``, which must not rebind a spec's bare ``python`` or the
-    agent's shell calls to the gateway venv. Only ``kirocrew`` itself must win,
-    so :func:`_own_kirocrew_dirs` goes ahead of ``~/.local/bin``.
+    ``Scripts\\``) are appended after *base_path* so the ``kirocrew`` wrappers and
+    bundled ``uv`` resolve on a Windows gateway; only the hand-unpacked Node
+    trees (:func:`_node_tree_dirs`, none for a pinned ``home``) follow them.
+    Not first: that dir also holds ``python``/``pip``, which must not rebind a
+    spec's bare ``python`` or the agent's shell calls to the gateway venv. Only
+    ``kirocrew`` itself must win, so :func:`_own_kirocrew_dirs` goes ahead of
+    ``~/.local/bin``.
 
     NOT extended by ``mcp.extra_path_dirs`` / :func:`register_mcp_path_dirs`:
     callers include the trusted agent-runtime resolvers
@@ -1090,7 +1130,21 @@ def augmented_path(base_path: str = "", *, home: str | None = None) -> str:
         parts.append(p)
         parts.extend(after.get(i, ()))
     parts.extend(_interpreter_script_dirs())
+    if own:
+        parts.extend(_node_tree_dirs())
     return os.pathsep.join(parts)
+
+
+def _node_tree_dirs() -> list[str]:
+    """The hand-unpacked Node trees :func:`augmented_path` ends with.
+
+    Listed unchecked, like the :func:`user_tool_bin_dirs` guesses, because event-loop
+    callers compose a PATH. Last, so a tree supplies programs found nowhere else;
+    :func:`_appended_dirs` keeps it last when a caller adds directories.
+    """
+    home = os.path.expanduser("~")
+    dirs = (_validated_bin_dir(os.path.normpath(t.format(home=home))) for t in _NODE_TREE_DIRS)
+    return [d for d in dirs if d]
 
 
 def _interpreter_script_dirs() -> list[str]:
@@ -1315,23 +1369,28 @@ def mcp_search_path(env_path: str) -> str:
     augmentation: a spec's pinned toolchain still wins, while an explicitly
     named dir outranks the built-in guesses. ``dedup_path`` collapses overlap.
     In gatewayd the handed registered dirs (:func:`adopt_registered_path_dirs`)
-    follow every other entry.
+    follow every other entry but a hand-unpacked Node tree.
     """
     extra = _extra_mcp_path_dirs()
     if not extra:
         # Byte-identical to the unextended path when nothing is contributed, so
         # an install that never uses the setting cannot be perturbed by it; in
         # gatewayd any handed dirs still trail it.
-        return _appended_dirs(spec_env_path(env_path), _handed_path_dirs)
+        path, part = spec_env_path(env_path), gateway_spec_path()
+        # A saved spec PATH is already expanded: only its own entries lead.
+        own = spec_path_own_entries(path, part) if _handed_path_dirs else None
+        if own is None:
+            return _appended_dirs(path, _handed_path_dirs)
+        return _joined_spec_path(own, _appended_dirs(part, _handed_path_dirs))
     if not isinstance(env_path, str):
         logger.debug("ignoring non-string MCP spec PATH: %s", type(env_path).__name__)
         env_path = ""
     parts = [
         *_spec_path_entries(env_path),
         *extra,
-        augmented_path(os.environ.get("PATH", "")),
+        _appended_dirs(augmented_path(os.environ.get("PATH", "")), _handed_path_dirs),
     ]
-    return _appended_dirs(dedup_path(os.pathsep.join(filter(None, parts))), _handed_path_dirs)
+    return dedup_path(os.pathsep.join(filter(None, parts)))
 
 
 def resolved_command_casing(path: str | None) -> str:
@@ -1421,25 +1480,35 @@ def mcp_runtime_path(base_path: str = "") -> str:
 
 
 def append_mcp_path_dirs(path: str) -> str:
-    """*path* with the contributed MCP dirs appended AFTER every entry, for an agent child.
+    """*path* with the contributed MCP dirs appended, for an agent child.
 
     kiro-cli resolves a bare-name server command against the PATH it inherits, and
     its spec carries no contributed dir (:func:`spec_env_path`), so a gateway whose
     PATH lacks one (a service installed from a non-login shell) starts no such
     server. The dirs TRAIL, unlike :func:`mcp_runtime_path`, because the agent's
     shell resolves against this PATH too: they only supply names found nowhere
-    else. Every existing entry, an empty (cwd) one too, is kept verbatim. Computed
-    per spawn, stored nowhere. A ``~user`` entry may block on lookup: run off-loop.
+    else but in a hand-unpacked Node tree (:func:`_appended_dirs`). Every existing
+    entry, an empty (cwd) one too, is kept verbatim. Computed per spawn, stored
+    nowhere. A ``~user`` entry may block on lookup: run off-loop.
     """
     return _appended_dirs(path, _dedup_dirs(_extra_mcp_path_dirs()))
 
 
 def _appended_dirs(path: str, dirs: Sequence[str]) -> str:
-    """*path* with each of *dirs* it lacks appended; every entry of *path* kept verbatim."""
-    present = {os.path.normcase(os.path.normpath(p)) for p in path.split(os.pathsep) if p}
+    """*path* with each of *dirs* it lacks appended; every entry of *path* kept verbatim.
+
+    They go ahead of the :func:`_node_tree_dirs` that :func:`augmented_path` ends
+    with, known by its whole ending: a tree *path* inherited keeps its place. Pass
+    its output before any de-dup, which can drop part of that ending.
+    """
+    entries = path.split(os.pathsep) if path else []
+    present = {os.path.normcase(os.path.normpath(p)) for p in entries if p}
     norm = os.path.normcase
     added = [d for d in dirs if norm(os.path.normpath(d)) not in present]
-    return os.pathsep.join([p for p in (path, *added) if p]) if added else path
+    trees = _node_tree_dirs()
+    tail = [*_interpreter_script_dirs(), *trees]
+    end = len(entries) - (len(trees) if entries[-len(tail) :] == tail else 0)
+    return os.pathsep.join([*entries[:end], *added, *entries[end:]]) if added else path
 
 
 def activate_mise(env: MutableMapping[str, str] | None = None) -> list[str]:

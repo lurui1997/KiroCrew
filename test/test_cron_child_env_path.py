@@ -61,7 +61,9 @@ def test_a_contributed_mcp_dir_trails_the_path(monkeypatch, tmp_path) -> None:
 
     path = _clean_cron_env()["PATH"]
 
-    assert path.split(os.pathsep)[-1] == str(contributed)
+    # Behind every entry but the guessed Node trees.
+    trees = env_mod._node_tree_dirs()
+    assert path.split(os.pathsep)[-len(trees) - 1 :] == [str(contributed), *trees]
     assert shutil.which("launcher", path=path) == str(contributed / "launcher")
 
 

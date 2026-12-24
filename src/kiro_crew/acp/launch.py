@@ -59,6 +59,7 @@ from kiro_crew.constants import (
     KIROCREW_SPAWNED_VALUE,
 )
 from kiro_crew.env import (
+    _appended_dirs,
     _node_version_key,
     _validated_bin_dir,
     append_mcp_path_dirs,
@@ -721,8 +722,8 @@ def _resolve_self_served_bin(backend: str) -> tuple[str | None, str]:
     # Empty off Windows; each entry passes the same absolute, no-separator, no-NUL
     # test as ``_validated_bin_dir``.
     npm_dirs = env_node_windows.npm_global_dirs(home) if launch.installs_with_npm_global else []
-    search_path = os.pathsep.join(
-        p for p in (augmented_path(os.environ.get("PATH", "")), *install_dirs, *npm_dirs) if p
+    search_path = _appended_dirs(
+        augmented_path(os.environ.get("PATH", "")), [d for d in (*install_dirs, *npm_dirs) if d]
     )
 
     override = os.environ.get(launch.bin_env_var)

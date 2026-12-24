@@ -18,6 +18,7 @@ import os
 import shutil
 import stat
 import sys
+import threading
 from pathlib import Path
 
 import pytest
@@ -198,14 +199,108 @@ def test_glibc217_tree_ranks_ahead_of_every_nvm_version(home):
     assert _norm(tree) not in {_norm(d) for d in pinned}
 
 
+def test_an_unpacked_node_tree_is_searched_last(home):
+    """``~/.local/node`` is listed unchecked, behind every entry; a pinned home gets none."""
+    trees = [_norm(home / ".local" / d / "bin") for d in ("node", os.path.join("share", "node"))]
+    dirs = [_norm(d) for d in augmented_path("/usr/bin").split(os.pathsep)]
+    assert dirs[-2:] == trees
+    assert not set(trees) & set(dirs[:-2])
+    pinned = augmented_path("", home=str(home)).split(os.pathsep)
+    assert not set(trees) & {_norm(d) for d in pinned}
+
+
+def test_a_contributed_dir_goes_ahead_of_an_unpacked_node_tree(home, tmp_path, monkeypatch):
+    """``mcp.extra_path_dirs`` is named by the operator, the tree only guessed."""
+    tools = str(tmp_path / "tools")
+    monkeypatch.setattr(env_mod, "_config_path_dirs", (tools,))
+    path = augmented_path("/usr/bin")
+    entries = path.split(os.pathsep)
+    want = [*entries[:-2], tools, *entries[-2:]]
+    assert env_mod.append_mcp_path_dirs(path).split(os.pathsep) == want
+
+
+def test_an_inherited_node_tree_stays_ahead_of_a_named_dir(home, tmp_path, monkeypatch):
+    """The interpreter's dir is inherited too, so de-dup drops it from the ending."""
+    tools, tree = str(tmp_path / "tools"), env_mod._node_tree_dirs()[0]
+    inherited = os.pathsep.join([*env_mod._interpreter_script_dirs(), tree])
+    monkeypatch.setenv("PATH", inherited)
+    monkeypatch.setattr(env_mod, "_handed_path_dirs", (tools,))
+    searched = [env_mod.mcp_search_path(""), env_mod.mcp_search_path(env_mod.spec_env_path(""))]
+    monkeypatch.setattr(env_mod, "_config_path_dirs", (tools,))
+    searched += [env_mod.append_mcp_path_dirs(p) for p in (inherited, augmented_path(inherited))]
+    for dirs in (path.split(os.pathsep) for path in searched):
+        assert dirs.index(tree) < dirs.index(tools)
+
+
+@pytest.mark.parametrize("inherited", [False, True], ids=["guessed", "inherited"])
+def test_opencodes_installer_folder_outranks_only_a_guessed_node_tree(
+    home, tmp_path, monkeypatch, inherited
+):
+    """A tree the gateway's own PATH lists keeps its place ahead of ``~/.opencode/bin``."""
+    from kiro_crew.acp import client as acp_client
+    from kiro_crew.agent_sdk.backends import ACP_BACKEND_OPENCODE, launch_for
+
+    launch = launch_for(ACP_BACKEND_OPENCODE)
+    monkeypatch.delenv(launch.bin_env_var, raising=False)
+    monkeypatch.setattr(acp_client, "_mise_which", lambda _tool: None)
+    tree = home / ".local" / "node" / "bin"
+    monkeypatch.setenv("PATH", str(tree if inherited else tmp_path))
+    _resolved, searched = acp_client._resolve_self_served_bin(ACP_BACKEND_OPENCODE)
+    dirs = searched.split(os.pathsep)
+    installer = _index(dirs, home / ".opencode" / "bin")
+    assert (_index(dirs, tree) < installer) is inherited
+
+
+def test_a_rescan_picks_up_a_version_installed_since(home):
+    """The list is remembered until a rescan, and the rescan replaces it."""
+    before = env_mod.node_all_bin_dirs()
+    new = _node_bin(home / ".nvm" / "versions" / "node" / "v24.0.0" / "bin")
+    assert env_mod.node_all_bin_dirs() == before
+    env_mod.rescan_node_all_bin_dirs()
+    after = env_mod.node_all_bin_dirs()
+    assert [_norm(d) for d in after] == [_norm(new), *map(_norm, before)]
+
+
+def test_a_reader_during_a_rescan_never_scans(home, monkeypatch):
+    """The rescan runs in a worker held mid-scan while this thread reads the list."""
+    before = env_mod.node_all_bin_dirs()
+    new = _node_bin(home / ".nvm" / "versions" / "node" / "v24.0.0" / "bin")
+    scan = env_mod._manager_version_bin_dirs
+    scanning, release = threading.Event(), threading.Event()
+    scanners: list[threading.Thread] = []
+
+    def _held_scan(*args, **kwargs):
+        scanners.append(threading.current_thread())
+        if threading.current_thread() is worker:
+            scanning.set()
+            assert release.wait(30)
+        return scan(*args, **kwargs)
+
+    monkeypatch.setattr(env_mod, "_manager_version_bin_dirs", _held_scan)
+    worker = threading.Thread(target=env_mod.rescan_node_all_bin_dirs, daemon=True)
+    worker.start()
+    try:
+        assert scanning.wait(30)
+        # Were the list dropped first, this read would scan and join ``scanners``.
+        during = env_mod.node_all_bin_dirs()
+    finally:
+        release.set()
+        worker.join(30)
+    assert not worker.is_alive(), "the rescan worker did not finish after its release"
+    assert during == before
+    assert scanners == [worker]
+    assert _norm(env_mod.node_all_bin_dirs()[0]) == _norm(new)
+
+
 @_POSIX_ONLY
 def test_neither_present_leaves_the_composition_unchanged(home):
-    """Own dir, the fixed guesses, every version dir, then the interpreter: no new entry."""
+    """Own dir, fixed guesses, version dirs, interpreter, unpacked trees: no new entry."""
     want = [
         *env_mod._own_kirocrew_dirs(),
         *env_mod.user_tool_bin_dirs(str(home)),
         *env_mod.node_all_bin_dirs(),
         *env_mod._interpreter_script_dirs(),
+        *env_mod._node_tree_dirs(),
     ]
     assert augmented_path("").split(os.pathsep) == want
     nvm = home / ".nvm" / "versions" / "node"

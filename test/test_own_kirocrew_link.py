@@ -117,7 +117,7 @@ class TestAnAgentReachesThisInstall:
 
         own = dirs.index(str(host["crew_home"] / OWN_KIROCREW_DIR))
         assert own < dirs.index(str(host["home"] / ".local" / "bin"))
-        tail = env_mod._interpreter_script_dirs()
+        tail = env_mod._interpreter_script_dirs() + env_mod._node_tree_dirs()
         assert dirs[-len(tail) :] == tail
 
     def test_before_the_gateway_links_it_the_lookup_is_unchanged(self, host) -> None:

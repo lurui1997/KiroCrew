@@ -437,8 +437,11 @@ def test_handed_dirs_are_validated_and_append_after_every_entry(
     env_mod.adopt_registered_path_dirs(os.pathsep.join([handed, present, handed, "relative-bin"]))
 
     assert env_mod._handed_path_dirs == (handed, present)
-    assert mcp_search_path(present) == os.pathsep.join([composed, handed])
-    assert mcp_search_path(present).split(os.pathsep)[-1] == handed
+    trees = env_mod._node_tree_dirs()
+    assert composed.split(os.pathsep)[-len(trees) :] == trees
+    # Behind every entry but the guessed Node trees.
+    kept = composed.split(os.pathsep)[: -len(trees)]
+    assert mcp_search_path(present).split(os.pathsep) == [*kept, handed, *trees]
 
 
 def test_gatewayd_main_adopts_the_handed_dirs_and_drops_the_key(tmp_path) -> None:
@@ -487,7 +490,8 @@ def test_a_registered_dir_reaches_a_declared_path_backend_in_the_daemon(
 
     The gateway registers a dir and spawns the daemon; the daemon starts with an
     empty registry, pins the handed gateway part, adopts the handed dirs, and
-    composes a declared PATH: declared entries, the gateway part, then the dir.
+    composes a declared PATH: declared entries, the gateway part, then the dir,
+    ahead of the guessed Node trees that end the gateway part.
     """
     from kiro_crew.mcp_gateway.hashing import GATEWAY_PATH_ENV
 
@@ -507,12 +511,10 @@ def test_a_registered_dir_reaches_a_declared_path_backend_in_the_daemon(
     monkeypatch.setenv("PATH", str(tmp_path / "daemon-only-bin"))
     env_mod.pin_gateway_spec_path(daemon_env[GATEWAY_PATH_ENV])
     env_mod.adopt_registered_path_dirs(daemon_env[env_mod.REGISTERED_PATH_DIRS_ENV])
-    expected = [
-        *env_mod.dedup_path(
-            os.pathsep.join([str(declared_dir), daemon_env[GATEWAY_PATH_ENV]])
-        ).split(os.pathsep),
-        registered,
-    ]
+    expected = env_mod.dedup_path(
+        os.pathsep.join([str(declared_dir), daemon_env[GATEWAY_PATH_ENV]])
+    ).split(os.pathsep)
+    expected.insert(-len(env_mod._node_tree_dirs()), registered)
     captured = asyncio.run(
         _captured_backend_env(
             monkeypatch,

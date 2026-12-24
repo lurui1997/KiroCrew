@@ -83,7 +83,8 @@ class TestAugmentedPath:
         # base_path sits after the well-known extras but BEFORE the
         # interpreter fallback: its own folder, then its scripts folder when
         # that is a different one (a system interpreter without a venv).
-        tail = env_mod._interpreter_script_dirs()
+        # The hand-unpacked Node trees close the list.
+        tail = env_mod._interpreter_script_dirs() + env_mod._node_tree_dirs()
         assert dirs[-len(tail) :] == tail
         assert dirs[-len(tail) - 1] == "/usr/bin"
         assert tail[0] == str(Path(sys.executable).parent)
@@ -97,7 +98,7 @@ class TestAugmentedPath:
         and every user-configured MCP that spawns the ``kirocrew`` wrapper
         (e.g. ``kirocrew-core``) is dropped. Appending ``sys.executable``'s
         parent restores parity with the POSIX ``bin/`` layout systemd already
-        picks up. It must be the LAST entry: the dir also holds ``python`` /
+        picks up. Only the unpacked Node trees follow it: the dir also holds ``python`` /
         ``pip``, and placing it before base_path would rebind a user MCP's
         bare ``"command": "python"`` to the gateway's venv interpreter.
         """
@@ -105,7 +106,7 @@ class TestAugmentedPath:
         monkeypatch.setattr(sys, "executable", fake_exe)
         monkeypatch.setattr(env_mod, "_INTERPRETER_SCRIPTS_DIR", str(Path(fake_exe).parent))
         dirs = augmented_path("/usr/bin").split(os.pathsep)
-        assert dirs[-1] == str(Path(fake_exe).parent)
+        assert dirs[-3:] == [str(Path(fake_exe).parent), *env_mod._node_tree_dirs()]
         # base_path still outranks the interpreter dir.
         assert dirs.index("/usr/bin") < dirs.index(str(Path(fake_exe).parent))
 
@@ -142,7 +143,7 @@ class TestAugmentedPath:
         monkeypatch.setattr(env_mod, "_INTERPRETER_SCRIPTS_DIR", str(scripts))
         searched = augmented_path(str(tmp_path / "empty"))
         dirs = searched.split(os.pathsep)
-        assert dirs[-2:] == [str(backend), str(scripts)]
+        assert dirs[-4:-2] == [str(backend), str(scripts)]
         found = shutil.which("uvx", path=searched)
         assert found is not None
         assert os.path.normcase(found) == os.path.normcase(str(uvx))
@@ -153,7 +154,7 @@ class TestAugmentedPath:
         monkeypatch.setattr(sys, "executable", fake_exe)
         monkeypatch.setattr(env_mod, "_INTERPRETER_SCRIPTS_DIR", str(Path(fake_exe).parent))
         dirs = augmented_path("/usr/bin").split(os.pathsep)
-        assert dirs[-1] == str(Path(fake_exe).parent)
+        assert dirs[-3:] == [str(Path(fake_exe).parent), *env_mod._node_tree_dirs()]
         assert dirs.count(str(Path(fake_exe).parent)) == 1
 
     def test_local_bin_before_toolbox(self) -> None:
@@ -440,7 +441,7 @@ class TestAugmentedPath:
         assert dirs.index("/opt/homebrew/bin") < dirs.index("/usr/bin")
 
     def test_interpreter_fallback_is_appended_even_when_inherited(self, monkeypatch) -> None:
-        """The ``sys.executable`` fallback is appended last regardless.
+        """The ``sys.executable`` fallback is appended after base_path regardless.
 
         Its purpose is to resolve console-script wrappers found nowhere else, so
         the de-dup against base_path must not drop it even if base_path already
@@ -451,7 +452,7 @@ class TestAugmentedPath:
         interp_dir = str(Path(fake_exe).parent)
         monkeypatch.setattr(env_mod, "_INTERPRETER_SCRIPTS_DIR", interp_dir)
         dirs = augmented_path(os.pathsep.join(["/usr/bin", interp_dir])).split(os.pathsep)
-        assert dirs[-1] == interp_dir
+        assert dirs[-3:] == [interp_dir, *env_mod._node_tree_dirs()]
 
     @pytest.mark.usefixtures("_posix_anchoring")
     def test_reprepend_dedup_uses_normcase_normpath(self, monkeypatch) -> None:
@@ -610,6 +611,7 @@ class TestAugmentedPath:
             no_base = augmented_path("").split(os.pathsep)
         finally:
             env_mod._node_all_bin_dirs.cache_clear()
+        tail += env_mod._node_tree_dirs()
         assert no_base[-len(tail) :] == tail
         old = os.pathsep.join([*no_base[: -len(tail)], base, *tail])
         assert self._first_seen(got) == self._first_seen(old)
@@ -667,7 +669,7 @@ class TestAugmentedPath:
             dirs = augmented_path(os.pathsep.join(entries)).split(os.pathsep)
         finally:
             env_mod._node_all_bin_dirs.cache_clear()
-        tail = env_mod._interpreter_script_dirs()
+        tail = env_mod._interpreter_script_dirs() + env_mod._node_tree_dirs()
         extras = extras_and_tail[: -len(tail)]
         # Same string as main: every extra, then the inherited PATH, then the tail.
         assert dirs == extras + entries + tail
@@ -1065,11 +1067,6 @@ class TestNodeAllBinDirs:
         )
         d.mkdir(parents=True)
         assert str(d) in node_all_bin_dirs()
-
-    def test_cache_info_exists(self) -> None:
-        """lru_cache exposes cache_info -- confirms decorator is applied."""
-        assert hasattr(env_mod._node_all_bin_dirs, "cache_info")
-        assert hasattr(env_mod._node_all_bin_dirs, "cache_clear")
 
 
 class TestEnsureNode:
