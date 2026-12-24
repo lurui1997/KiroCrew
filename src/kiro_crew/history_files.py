@@ -218,7 +218,7 @@ def _resolve_retention_days() -> int:
 
     Returns the configured retention window in days, or ``-1`` when cleanup is
     disabled. Also ``-1`` when the setting cannot be read: the load failed, or
-    ``config.json`` or ``config.local.json`` did not parse and the load answered
+    ``config.json`` or ``config.local.json`` did not read or parse and the load answered
     with defaults (:func:`~kiro_crew.config.unparsed.read_as_defaults`). The
     owner's value is unknown then and may be ``-1``, so the sweep deletes no
     expired segment and no crew log, and the first sweep after the file is fixed
@@ -227,7 +227,7 @@ def _resolve_retention_days() -> int:
     try:
         cfg = KiroCrewConfig.load()
         if read_as_defaults(cfg):
-            logger.info("Archive retention sweep skipped: a config file does not parse")
+            logger.info("Archive retention sweep skipped: a config file does not read or parse")
             return -1
         return int(cfg.session.archive_retention_days)
     except Exception:
