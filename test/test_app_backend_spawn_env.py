@@ -298,6 +298,22 @@ class TestGatewayOriginInjection:
         assert env["KIROCREW_PROXY_SECRET"] == self._SECRET
         assert "KIROCREW_SEL_ROUTE" not in env
 
+    def test_an_app_with_a_local_owner_subject_name_gets_no_audit_route(
+        self, tmp_path, app_env, monkeypatch
+    ):
+        """The token mint refuses ``local-app`` and ``local-startup``: a route would 403 every row.
+
+        Those names are reserved now, so a test app stands in for one installed before.
+        """
+        monkeypatch.setattr("kiro_crew.shared_crew.owner.LOCAL_BOOTSTRAP_SUBJECTS", ("origin-app",))
+        name = self._install_backend_app(tmp_path)
+        self._write_secret(name)
+        monkeypatch.setenv("KIROCREW_BOUND_PORT", "8123")
+        _result, env = self._capture_child_env(monkeypatch, name)
+        assert env["KIROCREW_GATEWAY_ORIGIN"] == "http://127.0.0.1:8123"
+        assert env["KIROCREW_PROXY_SECRET"] == self._SECRET
+        assert "KIROCREW_SEL_ROUTE" not in env
+
     def test_the_audit_route_signal_needs_the_marker_the_origin_and_the_secret(
         self, tmp_path, app_env, monkeypatch
     ):

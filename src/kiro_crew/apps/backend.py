@@ -968,8 +968,16 @@ def _start_app_backend_body(app_name: str, manifest: Any) -> AppProcess | None:
             ).hexdigest()
     # The audit route and the key mask rest on this one signal: marker (app token), origin
     # (where to post) and secret (who posts). ``sel_client``, ``sel_trust_root`` and the
-    # mask below read it and nothing else.
-    if _has_marker and gateway_origin and _proxy_secret:
+    # mask below read it and nothing else. The token mint refuses the local owner's own
+    # subjects (``validate_app_secret``), so an app that carries one keeps the old writer.
+    from kiro_crew.shared_crew.owner import LOCAL_BOOTSTRAP_SUBJECTS
+
+    if (
+        _has_marker
+        and app_name not in LOCAL_BOOTSTRAP_SUBJECTS
+        and gateway_origin
+        and _proxy_secret
+    ):
         env[KIROCREW_SEL_ROUTE_ENV] = "1"
     else:
         env.pop(KIROCREW_SEL_ROUTE_ENV, None)
