@@ -1,9 +1,9 @@
 """Tell people once when Slack refuses a code channel's writes, instead of failing silently.
 
-Two refusals switch a channel's context bar, tabs and commands off for good
-(`Slack Code authorization model`_): ``not_agent_channel`` (Slack does not hold
-the channel as a code channel) and ``not_authorized`` (this app is not the
-channel's agent any more). Each is said ONCE per channel, as a dashboard
+Two refusals switch a channel's context bar, tabs and commands off until the channel
+is adopted again (`Slack Code authorization model`_): ``not_agent_channel`` (Slack
+does not hold the channel as a code channel) and ``not_authorized`` (this app is not
+the channel's agent any more). Each is said ONCE per adoption, as a dashboard
 notification naming the channel, so the bar going stale has a reason someone
 can read. ``feature_disabled`` (the workspace has no code channels at all) is
 install-wide and already raises its own one-time notification through the

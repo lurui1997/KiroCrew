@@ -51,6 +51,17 @@ def _tell_owner(record: WorkspaceRecord) -> None:
         logger.debug("code channel %s: Code tab notice failed", record.channel_id, exc_info=True)
 
 
+def merged_refusal(current: WorkspaceRecord, record: WorkspaceRecord) -> str:
+    """The ``slack_off`` to store when a pass that ran on *record* merges into *current*.
+
+    A pass begun for an earlier session brings none: the channel was adopted again
+    meanwhile (``publishing.forget_refusal``), and its code would undo that.
+    """
+    if current.slack_off or current.session_key != record.session_key:
+        return current.slack_off
+    return record.slack_off
+
+
 class CodeTab:
     """Publish the Code tab, and owe its takedown while it may carry helper agents."""
 
@@ -323,6 +334,6 @@ class CodeTab:
             if current is not None and (current.view_id, current.diff_hash) == start:
                 current.view_id, current.diff_hash = record.view_id, record.diff_hash
                 current.diff_workers = record.diff_workers
-                current.slack_off = current.slack_off or record.slack_off
+                current.slack_off = merged_refusal(current, record)
                 await asyncio.to_thread(self._store.put, current)
         return done

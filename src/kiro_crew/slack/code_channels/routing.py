@@ -36,7 +36,7 @@ from typing import Any
 from kiro_crew.messaging.link import canonical_key
 from kiro_crew.sel import sel
 from kiro_crew.slack.channel_policy import channel_refusal, new_channel_refusal
-from kiro_crew.slack.code_channels import hooks, joined, recognition, thread_stop_gate
+from kiro_crew.slack.code_channels import commands, hooks, joined, recognition, thread_stop_gate
 from kiro_crew.slack.code_channels.binding import (
     BindingUnavailable,
     bound_slot,
@@ -902,6 +902,10 @@ async def _bind_channel(
             )
             from kiro_crew.slack.handler import is_shared_listed
 
+            if await asyncio.to_thread(store().get_binding, channel) is None:
+                # Before the write, so a crash between the two leaves no refusal.
+                revoked = await asyncio.to_thread(store().was_revoked, channel)
+                await commands.forget_refusals(team_id, channel, required=revoked)
             if bool(actor) and is_shared_listed(actor):
                 # A shared user's request binds a session only while they are still
                 # this channel's opener, asked in the store's own lock with the write;

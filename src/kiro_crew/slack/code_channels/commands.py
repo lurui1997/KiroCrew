@@ -49,6 +49,7 @@ from kiro_crew.slack.code_channels.models import UNAVAILABLE_ERRORS, CodeChannel
 from kiro_crew.slack.code_channels.store import Binding, store
 from kiro_crew.slack.code_channels.surface_store import get_async as surface_get
 from kiro_crew.slack.code_channels.surface_store import update_async as surface_update
+from kiro_crew.slack.code_channels.workspace import core, publishing
 from kiro_crew.slack.message_gate import turn_admitted
 
 logger = logging.getLogger(__name__)
@@ -266,6 +267,31 @@ async def sync_commands(binding: Binding) -> None:
         logger.warning("code channel %s: command sync failed", channel, exc_info=True)
     finally:
         surface.release(token)
+
+
+async def forget_refusals(team_id: str, channel: str, *, required: bool) -> None:
+    """Drop what Slack refused a channel that is about to be adopted (again).
+
+    The refusals were about the binding the channel lost, so the next sync and the
+    next context bar ask Slack once more, and a channel still refused stores its
+    code (and tells its people) again. Under the locks the writers of those codes
+    hold. *required* (a channel unbound before): a failure raises, so the bind is not
+    written over a kept refusal and the next message tries again. Else it is logged.
+    """
+    try:
+        async with _lock(channel):
+            record = await surface_get(channel)
+            stored = record is not None and (
+                record.commands_off or record.commands_digest or record.notices
+            )
+            if stored and surface.commit_if_not_stopped(channel):
+                await surface_update(channel, commands_off="", commands_digest="", notices=())
+        if (service := core.service()) is not None:
+            await publishing.forget_refusal(service, team_id, channel)
+    except Exception:
+        if required:
+            raise
+        logger.warning("code channel %s: refusals not cleared", channel, exc_info=True)
 
 
 async def on_turn_start(binding: Binding, _event: Any) -> None:

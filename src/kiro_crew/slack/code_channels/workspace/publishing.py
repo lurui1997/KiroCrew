@@ -18,6 +18,7 @@ from dataclasses import dataclass, replace
 from types import SimpleNamespace
 from typing import TYPE_CHECKING, Any, Awaitable, Callable
 
+from kiro_crew.slack.code_channels import surface
 from kiro_crew.slack.code_channels.workspace import checkout_reads, git_ops
 from kiro_crew.slack.code_channels.workspace.context_bar import (
     PR_CI_UNREAD,
@@ -513,6 +514,23 @@ def write_fence(svc: WorkspaceService, binding: Any, *, board: bool) -> Callable
     if board:
         return lambda: svc._board_still_admitted(binding)
     return lambda: _activation_admits(binding)
+
+
+async def forget_refusal(svc: WorkspaceService, team: str, channel: str) -> None:
+    """Let a channel being adopted again publish: its stored refusal and bar digest go.
+
+    The session goes too (the next :meth:`~.service.WorkspaceService.ensure` writes
+    the new one), so a pass still running for the old session merges no refusal back.
+    """
+    key = f"{team}:{channel}"
+    async with svc._lock(key):
+        svc._sent_bar.pop(key, None)
+        record = await asyncio.to_thread(svc._store.get, team, channel)
+        if record is None or not (record.slack_off or record.bar_hash or record.session_key):
+            return
+        record.slack_off = record.bar_hash = record.session_key = ""
+        if surface.commit_if_not_stopped(channel):
+            await asyncio.to_thread(svc._store.put, record)
 
 
 async def republish_bar(svc: WorkspaceService, binding: Any) -> str | None:
