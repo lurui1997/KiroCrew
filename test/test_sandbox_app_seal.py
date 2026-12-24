@@ -224,3 +224,13 @@ def test_an_unlistable_apps_folder_fails_the_spawn_closed(
     monkeypatch.setattr(os, "scandir", scandir)
     with pytest.raises(PermissionError):
         sandbox._spawn_plan(sandbox_plan.BACKEND_NAMESPACE, "standard")
+
+
+def test_a_rule_on_the_data_folder_itself_adds_no_exception_for_it(crew: Path) -> None:
+    """The operator sealed ``data/``: an exception equal to its entry would only be refused."""
+    from kiro_crew.sandbox_app_seal import app_tree_layer
+
+    a = _app(crew, "alpha")
+    readonly, open_ = app_tree_layer(frozenset(), (), (str(a / "data"),))
+    assert str(a) in readonly
+    assert open_ == ()

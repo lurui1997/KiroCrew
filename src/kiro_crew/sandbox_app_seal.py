@@ -122,7 +122,7 @@ def app_tree_layer(
         if name in guarded or name in skip or data.is_symlink() or not data.is_dir():
             continue
         readonly.append(str(root / name))
-        real = os.path.realpath(root / name)
+        real = os.path.realpath(data)  # a rule on ``data/`` itself already seals it
         if not any(real == c or real.startswith(c.rstrip(os.sep) + os.sep) for c in ceilings):
             writable.append(str(data))
     return tuple(readonly), tuple(writable)

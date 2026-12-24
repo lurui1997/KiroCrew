@@ -915,6 +915,10 @@ it can write only its `data/`. What stays open:
   (`app_deps_dir`), inside the writable `data/`. A sandboxed shell can still add
   or change a module or a `.pth` file there, and the app's backend loads it on its
   next start. This is unchanged from before the seal and is not closed yet.
+- A separate filesystem mounted below an app's `data/` (for example an upload
+  volume at `apps/<name>/data/uploads`) is remounted read-only by the Linux
+  namespace backend, because the `data/` exception re-opens only its own mount.
+  Writes to it fail with `EROFS` until the mount is moved out of the app folder.
 - The seal is not enforced on Windows, with `agent.sandbox` `off`, or for a
   macOS spawn delegated to kiro-cli's own sandbox.
 
