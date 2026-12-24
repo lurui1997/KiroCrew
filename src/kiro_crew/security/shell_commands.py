@@ -660,6 +660,92 @@ def without_substitutions(command: str) -> str:
         pos = _shell._matching_close_paren(command, hit + 2, quote_at[hit + 2])[0]
 
 
+def substitutions_read_out(command: str) -> str:
+    """*command* with each unquoted ``$(…)`` / backtick span whose output is known read as
+    that output: an empty body, ``true`` or ``:`` prints nothing (``$HOME$()``,
+    ``r$(true)m``), and one ``echo`` of plain words prints them (``$(echo ~)``). Any other
+    span stays as written (``$(go env GOCACHE)/*`` names a real folder), so a floor reading
+    this view as well as *command* only adds refusals.
+    """
+    out: list[str] = []
+    pos = 0
+    quote_at: "dict[int, tuple[int, bool]] | None" = None
+    while True:
+        steps = _shell._iter_shell_chars(command, 0, False, pos)
+        hit = next(
+            (
+                s.offset
+                for s in steps
+                if s.active
+                and (s.char == "`" or s.char == "$" and command.startswith("(", s.offset + 1))
+                and not command.startswith("$((", s.offset)  # arithmetic prints a number
+            ),
+            None,
+        )
+        if hit is None:
+            return "".join(out) + command[pos:]
+        if command[hit] == "`":
+            end = _shell._backtick_closer(command, hit + 1) + 1
+            body = command[hit + 1 : end - 1]
+        else:
+            quote_at = quote_at or _walk._quote_states(command)
+            end, proven = _shell._matching_close_paren(command, hit + 2, quote_at[hit + 2])
+            end, body = (end, command[hit + 2 : end - 1]) if proven else (0, "")
+        if end <= 0:  # no close: the rest is one open span, read as written
+            return "".join(out) + command[pos:]
+        printed = _printed_words(body)
+        out.append(command[pos:hit] + (command[hit:end] if printed is None else printed))
+        pos = end
+
+
+#: Plain word text an ``echo`` prints as written: no expansion, quote, glob or escape.
+_PLAIN_WORD_RE = re.compile(r"[~\w./@%+=:,-]+")
+
+
+def _printed_words(body: str) -> "str | None":
+    """What a substitution *body* prints when that is known, else None: nothing for an
+    empty body, ``true`` or ``:``, the words of one ``echo`` of plain words."""
+    words = body.split()
+    if not words or words in (["true"], [":"]):
+        return ""
+    if words[0] != "echo" or not all(_PLAIN_WORD_RE.fullmatch(w) for w in words[1:]):
+        return None
+    return None if any(w.startswith("-") for w in words[1:]) else " ".join(words[1:])
+
+
+#: Stand-ins for a quoted ``{`` ``}`` ``,``, which no brace expansion reads.
+_BRACE_MASK = str.maketrans("{},", "\x03\x04\x05")
+_BRACE_UNMASK = str.maketrans("\x03\x04\x05", "{},")
+
+
+def brace_expanded(text: str, tokens_of: "Callable[[str], list[str]]") -> "list[str] | None":
+    """The words *tokens_of* reads from *text*, each unquoted brace group expanded as bash
+    does before any other expansion (``r{m,}`` is ``rm r``, ``{~,}`` is ``~``; an empty
+    result is no word), or None when *text* holds no unquoted group. A quoted or escaped
+    brace stays literal (``'/{,a}'``), so a floor reading this view as well as the words
+    as written only adds refusals."""
+    if "{" not in text:
+        return None
+    masked = "".join(
+        step.text if step.active else step.text.translate(_BRACE_MASK)
+        for step in _shell._iter_shell_chars(text)
+    )
+    if "{" not in masked:
+        return None
+    from .argv_floor_ssh_operand import _BRACE_EXPANSION_CAP, _brace_expansions
+
+    out: list[str] = []
+    for word in tokens_of(masked):
+        # shortcut: a word past the cap keeps its literal reading; a floor that must
+        # refuse such a word reads it some other way
+        expansions = (_brace_expansions(word) if "{" in word else None) or [word]
+        out += [w for w in expansions if w] if expansions != [word] else [word]
+        if len(out) > _BRACE_EXPANSION_CAP:
+            return None
+    out = [word.translate(_BRACE_UNMASK) for word in out]
+    return out if out != tokens_of(text) else None
+
+
 def _heredocs(text: str) -> "list[HereDoc]":
     """Each here-document body :func:`read_commands` finds in *text*."""
     if "<<" not in text:
