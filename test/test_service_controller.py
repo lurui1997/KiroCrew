@@ -563,7 +563,7 @@ class TestControllerDispatch:
         err = capsys.readouterr().err
         assert "Cancelled: nothing was installed or changed." in err
         assert calls[-1][:2] == ["sudo", "install"], calls
-        assert not os.path.exists(calls[-1][-2])
+        assert calls[-1][-2] == "/dev/stdin", calls  # piped: no staging file to leave
 
     @pytest.mark.parametrize(
         "left",
@@ -641,7 +641,7 @@ class TestControllerDispatch:
         assert "nothing was installed or changed" not in err
         assert calls[-1][:2] == ["sudo", "install"], calls
         assert calls[-1][-1] == str(svc_linux.UNIT_PATH), calls
-        assert not os.path.exists(calls[-1][-2])
+        assert calls[-1][-2] == "/dev/stdin", calls  # piped: no staging file to leave
 
     def test_install_routes_to_macos(self, capsys):
         from kiro_crew.service import controller

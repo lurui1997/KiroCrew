@@ -25,6 +25,7 @@ import shlex
 import subprocess
 import tempfile
 from pathlib import Path
+from typing import BinaryIO
 
 from kiro_crew.platform_compat import trusted_system_bin
 from kiro_crew.service import apparmor, selinux
@@ -50,6 +51,7 @@ from kiro_crew.service.linux_unit import (
     _current_user,
     _home_for_user,
     _linger_enabled,
+    _unit_program,
     render_unit,
 )
 
@@ -57,63 +59,92 @@ from kiro_crew.service.linux_unit import (
 log = logging.getLogger("kiro_crew.service.linux")
 
 
-def _write_unit_via_sudo(contents: str) -> subprocess.CompletedProcess[str]:
-    """Write the unit file at ``UNIT_PATH`` atomically via ``sudo install``.
+def _sudo_install_stdin(contents: str, dest: Path, mode: str) -> subprocess.CompletedProcess[str]:
+    """Run ``install -m <mode> -o root -g root /dev/stdin <dest>`` as root, with
+    *contents* as UTF-8 on its standard input.
 
-    Writes contents to a user-owned temp file first, then uses
-    ``sudo install -m 0644 -o root -g root`` to atomically place it at
-    ``UNIT_PATH`` with the correct ownership and mode in a single step.
-    The atomic rename inside ``install`` means a SIGINT or crash mid-write
-    leaves either the old unit file (if any) or no file at all — never a
-    partially-written file that systemd would fail to parse on
-    ``daemon-reload``.
+    The bytes are read from an unnamed file, never a path on root's command
+    line. A user-owned temp file named there could be renamed over by any
+    process of the same account between the write and the copy, so root would
+    install bytes this module never rendered. The whole text is written before
+    the privileged step starts, so a producer killed mid-write cannot leave
+    ``install`` a prefix, and the file is sealed (:func:`_sealed_copy`), so it
+    cannot change while sudo waits for a password.
     """
-    fd, tmp_path = tempfile.mkstemp(prefix="kirocrew-unit-", suffix=".service")
-    try:
-        with os.fdopen(fd, "w", encoding="utf-8") as fh:
-            fh.write(contents)
+    # Strict: a path byte that is not UTF-8 raises here, before anything runs.
+    data = contents.encode("utf-8")
+    with _sealed_copy(data) as staged:
         return subprocess.run(
             [
                 *_privilege_prefix(),
                 "install",
                 "-m",
-                "0644",
+                mode,
                 "-o",
                 "root",
                 "-g",
                 "root",
-                tmp_path,
-                str(UNIT_PATH),
+                "/dev/stdin",
+                str(dest),
             ],
+            stdin=staged,
             capture_output=True,
-            text=True,  # subprocess-encoding: locale -- sudo install writes in the locale
+            encoding="utf-8",
+            errors="replace",  # diagnostics only: sudo and install write in the locale
             check=False,
         )
-    finally:
-        try:
-            os.unlink(tmp_path)
-        except FileNotFoundError:
-            pass
+
+
+def _sealed_copy(data: bytes) -> BinaryIO:
+    """*data* in an unnamed file, rewound for reading.
+
+    On Linux a sealed memfd: once sealed nothing, not even another process of
+    this account holding the descriptor, can change or resize it. Elsewhere
+    (where only tests call this) an unlinked temp file.
+    """
+    memfd_create = getattr(os, "memfd_create", None)
+    if memfd_create is None:
+        staged = tempfile.TemporaryFile()
+        staged.write(data)
+        staged.seek(0)
+        return staged
+    import fcntl
+
+    fd = memfd_create("kirocrew-install", os.MFD_CLOEXEC | os.MFD_ALLOW_SEALING)
+    try:
+        view = memoryview(data)
+        while view:
+            view = view[os.write(fd, view) :]
+        seals = fcntl.F_SEAL_SEAL | fcntl.F_SEAL_SHRINK | fcntl.F_SEAL_GROW | fcntl.F_SEAL_WRITE
+        fcntl.fcntl(fd, fcntl.F_ADD_SEALS, seals)
+        os.lseek(fd, 0, os.SEEK_SET)
+        return os.fdopen(fd, "rb")
+    except BaseException:
+        os.close(fd)
+        raise
+
+
+def _write_unit_via_sudo(contents: str) -> subprocess.CompletedProcess[str]:
+    """Write the unit file at ``UNIT_PATH`` via ``sudo install``.
+
+    ``sudo install -m 0644 -o root -g root`` places it with the correct
+    ownership and mode in a single step, reading the text from a pipe
+    (:func:`_sudo_install_stdin`), so a SIGINT or crash mid-write never leaves
+    a partly written staging file behind.
+    """
+    return _sudo_install_stdin(contents, UNIT_PATH, "0644")
 
 
 def _install_file_via_sudo(contents: str, dest: Path, mode: str = "0644") -> None:
-    """Atomically place ``contents`` at ``dest`` as root, like the unit write.
+    """Place ``contents`` at ``dest`` as root, like the unit write.
 
     Same escalation path as the unit file — no second mechanism, and no kirocrew
-    or LLM-influenced code runs under sudo; only ``install`` is invoked.
+    or LLM-influenced code runs under sudo; only ``install`` is invoked, and it
+    reads the bytes from a pipe rather than a path the user can write.
     """
-    fd, tmp_path = tempfile.mkstemp(prefix="kirocrew-", suffix=".tmp")
-    try:
-        with os.fdopen(fd, "w", encoding="utf-8") as fh:
-            fh.write(contents)
-        res = _sudo_run("install", "-m", mode, "-o", "root", "-g", "root", tmp_path, str(dest))
-        if res.returncode != 0:
-            raise ServiceInstallError((res.stderr or res.stdout).strip())
-    finally:
-        try:
-            os.unlink(tmp_path)
-        except OSError:
-            pass
+    res = _sudo_install_stdin(contents, dest, mode)
+    if res.returncode != 0:
+        raise ServiceInstallError((res.stderr or res.stdout).strip())
 
 
 def _sudo_capture(*argv: str) -> tuple[int, str]:
@@ -414,6 +445,25 @@ def install(*, headless: bool = False) -> apparmor.ProfileOutcome:
             "service install`), or set $USER to a non-root account."
         )
 
+    # An AppImage runs from a per-launch mount under /tmp that is removed when
+    # the app exits, so a unit naming it fails 203/EXEC from then on, and another
+    # account could recreate the folder for systemd to run as this user.
+    # Deferred: the facade serves every module-level name of this family.
+    from kiro_crew.service.common import _in_mount, service_exec_path
+
+    # Looked up once: the unit below is rendered from this same answer, and the
+    # check reads the program render_unit writes to ExecStart.
+    bin_path = kirocrew_bin()
+    program = _unit_program(service_exec_path(bin_path), _current_uid(user))
+    if _in_mount(program):
+        raise ServiceInstallError(
+            f"Refusing to install a service that runs {program}: it is inside the\n"
+            "   AppImage's temporary mount, which goes away when the app exits.\n"
+            "   Nothing was written. Install the kirocrew CLI to a lasting place\n"
+            "   (see the install guide) and run its `service install`, or set\n"
+            "   KIROCREW_SERVICE_BIN to a kirocrew launcher outside that mount."
+        )
+
     # Last gate before anything is written: on an SELinux-enforcing host whose
     # kirocrew lives under $HOME, PID 1's domain is denied execute on the binary
     # this unit would name, so the unit can never start. Everything below
@@ -421,7 +471,7 @@ def install(*, headless: bool = False) -> apparmor.ProfileOutcome:
     # enabled unit crash-looping at 203/EXEC on every boot. Fires only on a
     # proven policy denial and fails open on every indeterminate answer, so a
     # host without SELinux, or in permissive mode, is unaffected.
-    blocked, selinux_reason = selinux.blocks_system_unit(kirocrew_bin())
+    blocked, selinux_reason = selinux.blocks_system_unit(bin_path)
     if blocked:
         raise ServiceInstallError(selinux_refusal(selinux_reason, headless=headless))
 
@@ -456,7 +506,7 @@ def install(*, headless: bool = False) -> apparmor.ProfileOutcome:
     # and its inode, mode, owner and ctime are as before; otherwise it is raised unchanged.
     unit_before = _unit_snapshot()
     try:
-        write_res = _write_unit_via_sudo(render_unit(headless=headless))
+        write_res = _write_unit_via_sudo(render_unit(headless=headless, bin_path=bin_path))
     except KeyboardInterrupt:
         if _unit_snapshot() == unit_before:
             raise ServiceInstallError("Cancelled: nothing was installed or changed.") from None

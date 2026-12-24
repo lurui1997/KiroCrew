@@ -138,8 +138,10 @@ def kirocrew_bin() -> str:
        are reaped out from under a persisted path.
     3. ``shutil.which("kirocrew")`` — the installed console script, for an
        install whose console script does not sit beside its interpreter.
+       Skipped inside an AppImage runtime mount, like source 2.
     4. ``sys.argv[0]`` — for development installs where ``kirocrew`` isn't on
-       the global PATH.
+       the global PATH. Returned even inside an AppImage runtime mount, so a
+       caller can name it; ``service install`` refuses such a program.
     """
     override = os.environ.get("KIROCREW_SERVICE_BIN", "").strip()
     if override:
@@ -151,10 +153,20 @@ def kirocrew_bin() -> str:
     running = _running_install_bin()
     if running is not None:
         return through_stable_link(running)
-    found = shutil.which("kirocrew")
-    if found:
-        return through_stable_link(found)
+    # Every PATH match, not only the first: a bundled launcher early on PATH must
+    # not hide a lasting one later.
+    for entry in os.environ.get("PATH", "").split(os.pathsep):
+        found = shutil.which("kirocrew", path=entry) if entry else None
+        if found and not _in_mount(found):
+            return through_stable_link(found)
     return through_stable_link(os.path.realpath(sys.argv[0]))
+
+
+def _in_mount(path: str) -> bool:
+    """Whether *path*, as written or resolved, is inside an AppImage runtime mount."""
+    from kiro_crew.config.paths import _in_ephemeral_tree
+
+    return _in_ephemeral_tree(Path(path)) or _in_ephemeral_tree(Path(os.path.realpath(path)))
 
 
 def service_exec_path(bin_path: str) -> str:
@@ -567,6 +579,8 @@ def service_path(home: str) -> str:
 
     An installer entry that is not absolute, or that holds a control character,
     is dropped (:func:`inheritable_path_entry`), as the cutover's ``PATH`` drops it.
+    So is one inside an AppImage runtime mount: the mount goes away when the app
+    exits, and another account could then recreate the folder.
 
     The installer's ``$PATH`` is split on the host's ``os.pathsep``: on Windows
     a ``:`` split cuts ``C:\\x;C:\\y`` into ``\\x;C``, a UNC-looking piece.
@@ -593,7 +607,8 @@ def service_path(home: str) -> str:
     ]
     # dict.fromkeys dedupes on first occurrence and preserves insertion order,
     # so the required prefixes keep their precedence over the installer's $PATH.
-    return ":".join(dict.fromkeys(required + env_path))
+    # Every entry, the required ones too: mise's dir comes from the environment.
+    return ":".join(e for e in dict.fromkeys(required + env_path) if not _in_mount(e))
 
 
 def _persistable_path_entry(entry: str, home: str) -> str:

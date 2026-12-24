@@ -61,7 +61,7 @@ class TestKirocrewBinOverride:
         clone = self._console_script(tmp_path / "clone" / ".venv" / "bin")
         monkeypatch.delenv("KIROCREW_SERVICE_BIN", raising=False)
         monkeypatch.setattr(common.sys, "executable", str(mine.parent / "python3"))
-        monkeypatch.setattr(common.shutil, "which", lambda _name: str(clone))
+        monkeypatch.setattr(common.shutil, "which", lambda _name, **_kw: str(clone))
 
         assert kirocrew_bin() == str(mine)
 
@@ -72,7 +72,7 @@ class TestKirocrewBinOverride:
         (worktree / ".git").write_text("gitdir: /repo/.git/worktrees/wt\n", encoding="utf-8")
         monkeypatch.delenv("KIROCREW_SERVICE_BIN", raising=False)
         monkeypatch.setattr(common.sys, "executable", str(mine.parent / "python3"))
-        monkeypatch.setattr(common.shutil, "which", lambda _name: "/usr/local/bin/kirocrew")
+        monkeypatch.setattr(common.shutil, "which", lambda _name, **_kw: "/usr/local/bin/kirocrew")
 
         assert kirocrew_bin() == "/usr/local/bin/kirocrew"
 
@@ -102,7 +102,7 @@ class TestKirocrewBinOverride:
         monkeypatch.setattr(wheel_engine, "stable_launch_path", rewrite)
         monkeypatch.delenv("KIROCREW_SERVICE_BIN", raising=False)
         monkeypatch.setattr(
-            common.shutil, "which", lambda _name: str(binary) if source == "which" else None
+            common.shutil, "which", lambda _name, **_kw: str(binary) if source == "which" else None
         )
         monkeypatch.setattr(common.sys, "argv", [str(binary)])
 
