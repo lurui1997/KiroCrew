@@ -7,13 +7,14 @@ from typing import TYPE_CHECKING
 
 from .. import subagent_persistence as persistence
 from ._component import ManagerComponent
+from .pid_record import is_recorded_process
 
 #: How long an async continuation waits for a finished run's shared KAS session
 #: to leave the parent's process before answering ``conversation_busy``: the
 #: run's turn cancel and its ``session/close`` are each bounded at 5 s.
 _SHARED_CLOSE_WAIT_SECS = 15.0
 
-#: Where a pid's start time is read (``_is_orphan_process``); absent, no
+#: Where a pid's start time is read (``is_recorded_process``); absent, no
 #: recorded pid can be told apart from a later process that reused it.
 _PROC_ROOT = Path("/proc")
 
@@ -314,11 +315,11 @@ class ContinuationCoordinator(ManagerComponent):
         kill failed; after a restart the record of that is the tombstone's
         ``leaked_process`` mark (:func:`list_leaked_processes`), which this reads.
         The recorded process holds the conversation while its pid is alive and not
-        shown to be a later process: the start-time check the startup sweep uses
-        (``_is_orphan_process``), so a reused pid frees it. Without ``/proc`` that
+        shown to be a later process: the identity check the startup sweep uses
+        (``is_recorded_process``), so a reused pid frees it. Without ``/proc`` that
         check cannot tell the two apart, so a live pid holds; the startup sweep
         drops such a mark. A mark that names no pid holds nothing, and with
-        ``/proc`` neither does one with no usable time the pid was recorded at.
+        ``/proc`` neither does one with no identity and no usable time.
         Reads the disk: callers run it off the loop.
         """
         verifiable = _PROC_ROOT.is_dir()
@@ -335,10 +336,7 @@ class ContinuationCoordinator(ManagerComponent):
                 continue
             if not self._manager._is_pid_alive(pid):
                 continue
-            recorded_at = state.get("pid_recorded_at", state.get("started", 0))
-            if isinstance(recorded_at, bool) or not isinstance(recorded_at, (int, float)):
-                recorded_at = 0.0
-            if not verifiable or self._manager._is_orphan_process(pid, recorded_at):
+            if not verifiable or is_recorded_process(state, pid, self._manager._is_orphan_process):
                 return run_id
         return None
 

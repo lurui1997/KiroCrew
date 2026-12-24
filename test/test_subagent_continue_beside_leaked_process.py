@@ -20,6 +20,7 @@ import pytest
 from subagent_continuable_helpers import _manager, _mock_sessions
 from subagent_persistence_helpers import proc_inode_built_late
 
+from kiro_crew import platform_compat
 from kiro_crew.subagent import SubagentInfo, SubagentManager
 from kiro_crew.subagent_manager import continuation
 from kiro_crew.subagent_persistence import (
@@ -130,6 +131,37 @@ async def test_a_proc_entry_first_looked_up_late_still_holds_the_conversation(li
         info, spawn = await _continue(_manager(_mock_sessions(resumed=True)), "leaked-i")
     assert _refused(info, "leaked-i"), info and info.error
     spawn.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+@pytest.mark.skipif(not _LINUX_PROC, reason="the identity check reads /proc")
+async def test_a_wall_clock_step_forward_does_not_free_the_conversation(live_proc) -> None:
+    # An hour's step after the record leaves its wall-clock stamp an hour behind.
+    await asyncio.to_thread(
+        _leaked_run,
+        "leaked-j",
+        live_proc.pid,
+        pid_recorded_at=time.time() - 3600,
+        pid_incarnation=platform_compat.process_incarnation_id(live_proc.pid),
+    )
+    info, spawn = await _continue(_manager(_mock_sessions(resumed=True)), "leaked-j")
+    assert _refused(info, "leaked-j"), info and info.error
+    spawn.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+@pytest.mark.skipif(not _LINUX_PROC, reason="the identity check reads /proc")
+async def test_a_wall_clock_step_back_does_not_hold_for_a_reused_pid(live_proc) -> None:
+    await asyncio.to_thread(
+        _leaked_run,
+        "leaked-k",
+        live_proc.pid,
+        pid_recorded_at=time.time() + 3600,
+        pid_incarnation="1:an-earlier-process",
+    )
+    info, spawn = await _continue(_manager(_mock_sessions(resumed=True)), "leaked-k")
+    assert info is spawn.return_value
+    spawn.assert_awaited_once()
 
 
 @pytest.mark.asyncio

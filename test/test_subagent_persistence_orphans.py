@@ -2,7 +2,7 @@
 
 ``_reconcile_orphans`` tombstones each untracked folder as a ``gateway_restart``
 (``result_available``, ``partial_result`` or ``notification_pending``) and kills a live PID
-only while ``pid_recorded_at`` says it is still the run's. Also covers the orphan notice,
+only while its record says it is still the run's. Also covers the orphan notice,
 ``prune_stale_tombstones`` (7-day age) and ``spawn_status`` from the folder. The
 ``agent_root`` fixture is in ``subagent_persistence_helpers.py``.
 """
@@ -379,6 +379,37 @@ class TestOrphanReconciliation:
         finally:
             child.kill()
             child.wait(timeout=30)
+
+    @pytest.mark.asyncio
+    @pytest.mark.skipif(not Path("/proc/self/stat").is_file(), reason="reads /proc")
+    @pytest.mark.parametrize(
+        "step, own", [(3600, True), (-3600, False)], ids=["forward-own", "back-reused-pid"]
+    )
+    async def test_a_wall_clock_step_does_not_change_whose_process_it_is(
+        self, agent_root, step, own
+    ):
+        """The recorded identity decides, however far the wall clock moved since the record."""
+        import os
+        import time
+        from unittest.mock import AsyncMock, MagicMock, patch
+
+        from kiro_crew import platform_compat
+        from kiro_crew.subagent import SubagentManager
+        from kiro_crew.subagent_persistence import update_state
+
+        pid = os.getpid()
+        identity = platform_compat.process_incarnation_id(pid) if own else "1:an-earlier-process"
+        manager = SubagentManager(sessions=MagicMock(), ctx_builder=MagicMock())
+        create_agent_folder("stepped", task="stuck task")
+        update_state(
+            "stepped", pid=pid, pid_recorded_at=time.time() - step, pid_incarnation=identity
+        )
+
+        # The pid is this process, so the kill is a double.
+        with patch.object(manager, "_kill_orphan_pid", new=AsyncMock(return_value=None)) as kill:
+            await manager._reconcile_orphans()
+
+        assert [c.args for c in kill.await_args_list] == ([(pid,)] if own else [])
 
     @pytest.mark.asyncio
     async def test_reconcile_uses_pid_recorded_at(self, agent_root):
