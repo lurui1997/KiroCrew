@@ -524,6 +524,31 @@ class TestFallback:
         assert host.sent == []
         host.assert_stopped_and_spawned()
 
+    def test_a_restart_inside_a_routed_backend_stops_nothing_and_spawns_nothing(
+        self, host, monkeypatch, capsys
+    ):
+        # Its sandbox hides the audit signing key, so a replacement started from here would
+        # lose every audit write: the refusal comes before the running gateway is stopped.
+        monkeypatch.setenv("KIROCREW_SEL_ROUTE", "1")
+        host.secret = ""  # the gateway cannot restart in place, so the fallback would run
+        host.boot_after_reads = None
+
+        with pytest.raises(SystemExit) as exc:
+            cli_server._restart(_PORT)
+
+        assert exc.value.code == 1
+        host.assert_not_stopped_or_spawned()
+        err = capsys.readouterr().err
+        assert "Nothing was stopped" in err and "from outside the backend" in err
+
+    def test_a_restart_inside_a_routed_backend_still_restarts_in_place(self, host, monkeypatch):
+        # The gateway re-execs itself, so no replacement is started in the backend's sandbox.
+        monkeypatch.setenv("KIROCREW_SEL_ROUTE", "1")
+        cli_server._restart(_PORT)
+
+        host.assert_not_stopped_or_spawned()
+        assert len(host.sent) == 1
+
     def test_no_secret_sends_nothing_and_falls_back(self, host):
         host.secret = ""
         host.boot_after_reads = None
