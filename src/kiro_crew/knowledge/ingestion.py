@@ -796,6 +796,7 @@ class IngestionPipeline:
         on_committed_in_txn: bool = False,
         include_paths: frozenset[str] | None = None,
         included: set[str] | None = None,
+        expected_real: str | None = None,
         keep_edited_group: bool = False,
         read_stamps: dict[str, str] | None = None,
     ) -> str | None:
@@ -894,7 +895,7 @@ class IngestionPipeline:
                     namespace=namespace, source_id=source_id, old_item_ids=old_item_ids,
                     on_committed=on_committed, on_duplicate=on_duplicate,
                     embed_priority=embed_priority, on_committed_in_txn=on_committed_in_txn,
-                    include_paths=include_paths, included=included,
+                    include_paths=include_paths, included=included, expected_real=expected_real,
                     keep_edited_group=keep_edited_group, read_stamps=read_stamps,
                 )
             finally:
@@ -922,6 +923,7 @@ class IngestionPipeline:
         on_committed_in_txn: bool = False,
         include_paths: frozenset[str] | None = None,
         included: set[str] | None = None,
+        expected_real: str | None = None,
         keep_edited_group: bool = False,
         read_stamps: dict[str, str] | None = None,
     ) -> str | None:
@@ -990,7 +992,8 @@ class IngestionPipeline:
         if on_progress:
             on_progress('reading', 0, 1)
         text, meta = await asyncio.to_thread(
-            self.reader.read, path, include_paths=include_paths, included=included)
+            self.reader.read, path, include_paths=include_paths, included=included,
+            **({"expected_real": expected_real} if expected_real is not None else {}))
         if original_name and meta.get('title') == p.stem:
             # The reader titles a document by the stem of the path it read. An
             # upload is read from a staging copy (``kn_<hex>``), so its title is

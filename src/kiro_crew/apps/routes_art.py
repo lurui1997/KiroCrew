@@ -963,6 +963,17 @@ async def handle_blob_proxy(request: web.Request) -> web.Response:
         await asyncio.get_running_loop().run_in_executor(None, _touch_served_blob, cache_path)
     except (OSError, NotImplementedError):
         pass
+    # Served from this one open, never by name again: the cache tree is
+    # agent-writable, so a name swapped for a link after the checks above would
+    # otherwise be followed by a second open. `open_checked` refuses a link at the
+    # name, and a descriptor whose real path is not the checked path (a parent
+    # swapped for a link) or that has a second name (a hard link). Local import: a
+    # module-level name would be served by this module's facade.
+    from kiro_crew.dashboard.opened_file_response import OpenedFileResponse, open_checked
+
+    fobj = await asyncio.to_thread(open_checked, cache_path, resolved_parent / cache_path.name)
+    if fobj is None:
+        return web.json_response({"error": "blob not found", "code": "blob_not_found"}, status=404)
     sel().log_api_access(
         caller="dashboard",
         operation="app_blob_proxy",
@@ -974,8 +985,8 @@ async def handle_blob_proxy(request: web.Request) -> web.Response:
     # `.svg` would otherwise run as a document on the dashboard's own origin. It
     # does not apply when the bytes load as an `<img>`, so store rendering is
     # unchanged.
-    return web.FileResponse(  # type: ignore[return-value]
-        cache_path,
+    return OpenedFileResponse(  # type: ignore[return-value]
+        fobj,
         headers={
             "Content-Type": content_type,
             "Cache-Control": f"public, max-age={24 * 60 * 60}",
