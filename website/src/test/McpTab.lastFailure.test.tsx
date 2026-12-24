@@ -72,6 +72,53 @@ beforeEach(() => {
   mockApi.kirocrewConfig.mockResolvedValue({})
 })
 
+// jsdom lays nothing out, so these pin the structure: the error is outside the
+// columns, in a full-width row pinned to the card's own width, with no `break-all`.
+describe('McpTab: an error stays readable in a narrow table', () => {
+  function expectFullWidth(text: HTMLElement) {
+    const line = within(screen.getByRole('group', { name: 'vault-backed' }))
+    expect(line.getByText(text.textContent!)).toBe(text)
+    expect(text).not.toHaveClass('break-all')
+    expect(screen.getByTestId('mcp-row-errors')).toHaveClass('sticky', 'left-0', 'w-[100cqw]')
+    expect(text.closest('td')).toHaveAttribute('colspan', '6')
+    expect(text.closest('tr')!.previousElementSibling).toBe(rowOf('vault-backed'))
+  }
+
+  it('the probe error, with its hand-off', async () => {
+    mockApi.mcpServers.mockResolvedValue([server({ status: 'error', error: 'timeout' })])
+    renderTab()
+    const notice = await screen.findByTestId('mcp-probe-error', undefined, ROW_WAIT)
+    expectFullWidth(within(notice).getByText('timeout'))
+    expect(within(notice).getByRole('button', { name: 'Ask the agent' })).toBeInTheDocument()
+  })
+
+  it('the saved error', async () => {
+    mockApi.mcpServers.mockResolvedValue([
+      server({ status: 'unknown', probeFailures: 1, lastError: 'timeout', lastFailedAt: NOW_S - 120, lastErrorHint: '' }),
+    ])
+    renderTab()
+    const notice = await screen.findByTestId('mcp-last-failure-error', undefined, ROW_WAIT)
+    expectFullWidth(within(notice).getByText('timeout'))
+  })
+
+  it.each(['check-failed', 'sealed'] as const)('the %s temp refusal', async cause => {
+    mockApi.mcpServers.mockResolvedValue([
+      server({ tempRefusals: [{ key: 'TMPDIR', path: '/data/run/t', cause }] }),
+    ])
+    renderTab()
+    const note = await screen.findByText(/Declared TMPDIR=\/data\/run\/t was ignored/, undefined, ROW_WAIT)
+    expect(note).not.toHaveClass('break-all')
+    expect(note.closest('td')).toHaveAttribute('colspan', '6')
+  })
+
+  it('a server with no failure has no error row', async () => {
+    mockApi.mcpServers.mockResolvedValue([server({})])
+    renderTab()
+    await screen.findByText('vault-backed', { selector: 'code' }, ROW_WAIT)
+    expect(screen.queryByTestId('mcp-row-errors')).toBeNull()
+  })
+})
+
 describe('McpTab: the last failure of a server', () => {
   it('shows when a failed server last failed, what it said, and a hint', async () => {
     mockApi.mcpServers.mockResolvedValue([
@@ -86,7 +133,7 @@ describe('McpTab: the last failure of a server', () => {
     ])
     renderTab()
     const failure = await screen.findByTestId('mcp-last-failure', undefined, ROW_WAIT)
-    expect(within(rowOf('vault-backed')).getByTestId('mcp-last-failure')).toBe(failure)
+    expect(within(rowOf('vault-backed').closest('tbody')!).getByTestId('mcp-last-failure')).toBe(failure)
     expect(failure).toHaveTextContent('Last failed 2m ago')
     expect(screen.getByTestId('mcp-last-failure-error')).toHaveTextContent('command not found: npx')
     expect(screen.getByTestId('mcp-last-failure-hint')).toHaveTextContent(
