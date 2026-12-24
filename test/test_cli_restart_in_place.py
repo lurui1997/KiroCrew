@@ -193,6 +193,14 @@ class _Host:
         self.spawn.assert_not_called()
 
 
+def _write_sel_key(data: bytes) -> None:
+    from kiro_crew.sel import sel_hmac_key_path
+
+    path = sel_hmac_key_path()
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_bytes(data)
+
+
 @pytest.fixture
 def host(monkeypatch, tmp_path):
     monkeypatch.setenv("KIROCREW_HOME", str(tmp_path))
@@ -527,9 +535,11 @@ class TestFallback:
     def test_a_restart_inside_a_routed_backend_stops_nothing_and_spawns_nothing(
         self, host, monkeypatch, capsys
     ):
-        # Its sandbox hides the audit signing key, so a replacement started from here would
-        # lose every audit write: the refusal comes before the running gateway is stopped.
+        # Its sandbox hides the audit signing key (an empty stand-in is what it reads), so a
+        # replacement started from here would lose every audit write: the refusal comes
+        # before the running gateway is stopped.
         monkeypatch.setenv("KIROCREW_SEL_ROUTE", "1")
+        _write_sel_key(b"")
         host.secret = ""  # the gateway cannot restart in place, so the fallback would run
         host.boot_after_reads = None
 
@@ -540,6 +550,19 @@ class TestFallback:
         host.assert_not_stopped_or_spawned()
         err = capsys.readouterr().err
         assert "Nothing was stopped" in err and "from outside the backend" in err
+
+    @pytest.mark.parametrize("key", [b"K" * 32, None], ids=["key-readable", "no-key-file"])
+    def test_a_routed_backend_that_can_read_the_key_stops_and_spawns(self, host, monkeypatch, key):
+        # An unconfined host leaves the key readable, so the replacement can sign rows.
+        monkeypatch.setenv("KIROCREW_SEL_ROUTE", "1")
+        if key is not None:
+            _write_sel_key(key)
+        host.secret = ""
+        host.boot_after_reads = None
+
+        cli_server._restart(_PORT)
+
+        host.assert_stopped_and_spawned()
 
     def test_a_restart_inside_a_routed_backend_still_restarts_in_place(self, host, monkeypatch):
         # The gateway re-execs itself, so no replacement is started in the backend's sandbox.

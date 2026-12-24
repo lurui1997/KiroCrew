@@ -219,6 +219,27 @@ def test_a_backend_with_an_origin_but_no_route_signal_still_signs(
     assert _last_row(tmp_path)["entry_hash"]
 
 
+def test_a_child_without_the_key_does_not_admit_a_segment_signed_with_the_empty_key(
+    spawned, tmp_path
+) -> None:
+    """The stand-in key is empty, so anyone can sign with it: no segment is history to it."""
+    import hashlib
+    import hmac
+
+    segment_dir = tmp_path / "security_events.d"
+    segment_dir.mkdir()
+    body = {"event_id": "planted-1", "event_type": "api_access", "operation": "planted"}
+    payload = json.dumps(body, sort_keys=True).encode()
+    forged = {**body, "entry_hash": hmac.new(b"", payload, hashlib.sha256).hexdigest()}
+    segment = segment_dir / "security_events-000001-20200101T000000Z.jsonl"
+    segment.write_text(json.dumps(forged) + "\n", encoding="utf-8")
+
+    log = SecurityEventLog(base_dir=tmp_path, sync=True)
+
+    assert log._segment_is_signed_by_us(segment) is True, "the setup must pass the key check"
+    assert "planted-1" not in json.dumps(log.recent(limit=100))
+
+
 def test_a_child_without_the_key_reads_the_log_as_unverifiable_not_tampered(
     monkeypatch, tmp_path
 ) -> None:

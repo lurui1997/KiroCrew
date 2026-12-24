@@ -492,6 +492,11 @@ def _read_sources_newest_first(
     exactly what a swapped directory exploits.
     """
     yield self._path
+    if getattr(self, "_no_write", False):
+        # A process in an app backend's tree holds no key, only an empty stand-in that anyone
+        # can sign with, so no segment can be vouched for: the live log is all it reads.
+        logger.debug("SEL offering no segment sources: this process holds no signing key")
+        return
     if pin is None:
         # _open_segment_dir already logged the refusal at the severity
         # the cause deserves (a planted link warns; a directory that
