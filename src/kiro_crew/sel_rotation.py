@@ -3,7 +3,8 @@
 The live log is closed into ``security_events.d`` at ``_SEGMENT_MAX_BYTES`` under a
 cross-process rotation lock, at most ``_SEGMENT_KEEP`` closed segments are kept (or the
 operator's raise of that count, ``sel.keep`` in the config beside the log), and
-``prune`` drops whole segments and live-log records older than ``_RETENTION_DAYS``.
+``prune`` closes a live log that holds records older than ``_RETENTION_DAYS`` and drops
+each segment whose newest record is older than that.
 Whether the calling thread may rotate at all is the class's ``_may_rotate``.
 
 Each function here whose first parameter is ``self`` is a ``SecurityEventLog`` method:
@@ -415,24 +416,7 @@ def _rotate_under_lock(self: SecurityEventLog) -> None:
         logger.warning("SEL rotation failed; continuing to append to %s", self._path, exc_info=True)
         return
     logger.info("SEL rotated %s -> %s (%d bytes)", self._path, target, size)
-    # Anchor on the REPLACEMENT log -- normally absent, so genesis -- and write
-    # the rotation record through the guarded append rather than assuming it
-    # lands first. Another process can create and append to the replacement in
-    # the gap after the rename (it sees a small file, so it never enters the
-    # rotation window and never takes this lock). Writing a genesis record
-    # blindly would then put TWO records claiming an empty prev_hash in the new
-    # log and break its chain from the second line. The guard notices the file
-    # already has content and the record chains off it instead, so the rotation
-    # record is the first one we could place rather than necessarily line 1.
-    self._reanchor_if_replaced()
-    try:
-        self._append_chained_locked([self._rotation_event(target, size)])
-    except OSError:
-        # The boundary record is lost but nothing is corrupt: the new log simply
-        # starts without one. _append_chained_locked already rolled the tip back
-        # to what it was, so the next batch chains off a record that is really
-        # on disk.
-        logger.warning("SEL rotation record could not be written", exc_info=True)
+    _open_replacement_log(self, target, size)
     self._enforce_segment_retention_locked()
 
 
@@ -656,10 +640,14 @@ def _enforce_segment_retention_locked(self: SecurityEventLog) -> int:
 
 
 def prune(self: SecurityEventLog, keep_days: int = _RETENTION_DAYS) -> int:
-    """Remove entries older than keep_days. Returns count removed.
+    """Age out whole segments past keep_days. Returns count of entries removed.
 
-    Streams the log line-by-line to bound memory usage, writes survivors
-    to a temp file, then atomically replaces the original. The append lock
+    A live log holding an entry past the cutoff is closed into a segment, never
+    cut, so an entry stays until every entry of its segment is past the cutoff.
+
+    Streams the log line-by-line to bound memory usage. Unparseable lines are
+    dropped by writing the rest to a temp file, then atomically replacing the
+    original. The append lock
     is held across the whole read+replace critical section so a concurrent
     append cannot land in the old file after the read pass and be lost by
     the replace: appends either complete before the read (and are copied)
@@ -682,7 +670,7 @@ def prune(self: SecurityEventLog, keep_days: int = _RETENTION_DAYS) -> int:
     is a once-a-day sweep on the maintenance executor, never on the event
     loop, and skipping it would postpone retention for a whole day. When
     the lock cannot be taken at all the live sweep is skipped and reported,
-    because doing it unserialized is what loses events. A rewrite that fails
+    because doing it unserialized is what loses events. A rewrite or rename that fails
     once the lock is held (a Windows reader holding the live log past the
     rename's retry budget, say) is not a lock problem: it is raised after the
     lock is released, so the heartbeat's ``SEL prune failed`` WARNING and its
@@ -729,17 +717,23 @@ def prune(self: SecurityEventLog, keep_days: int = _RETENTION_DAYS) -> int:
 
 
 def _prune_live_locked(self: SecurityEventLog, cutoff_dt: datetime, keep_days: int) -> int:
-    """Rewrite the live log without its aged-out entries. Returns count removed.
+    """Close the live log into a segment once it holds an aged-out entry. Returns count removed.
 
-    Caller holds ``_lock`` AND the cross-process rotation lock, so no sibling
-    can rotate the file out from under the read-then-replace below.
+    Caller holds the chain lock, ``_lock`` AND the cross-process rotation lock, so no
+    sibling can append to or rotate the file out from under the steps below.
+
+    No parseable record is ever cut from the file: the live log is one HMAC chain, and
+    dropping its head leaves the first survivor's ``prev_hash`` naming a deleted record,
+    which ``security verify`` cannot tell from tampering. The only lines the rewrite
+    drops are unparseable ones (a crash's torn append), which no ``prev_hash`` names.
+    Count retention is left to the next size rotation: this thread read no ``sel.keep``.
     """
-    cutoff_str = cutoff_dt.isoformat()
     _remove_orphan_prune_temps(self._path.parent)
     tmp_fd, tmp_path = tempfile.mkstemp(
         dir=str(self._path.parent), prefix=_PRUNE_TMP_PREFIX, suffix=_PRUNE_TMP_SUFFIX
     )
     live_removed = 0
+    aged = False
     try:
         with os.fdopen(tmp_fd, "w", encoding="utf-8") as tmp_f:
             with open(self._path, encoding="utf-8") as src_f:
@@ -749,12 +743,11 @@ def _prune_live_locked(self: SecurityEventLog, cutoff_dt: datetime, keep_days: i
                         continue
                     try:
                         data = json.loads(line)
-                        if data.get("timestamp", "") < cutoff_str:
-                            live_removed += 1
-                            continue
                     except json.JSONDecodeError:
                         live_removed += 1
                         continue
+                    written_at = _parse_timestamp(data.get("timestamp", ""))
+                    aged = aged or (written_at is not None and written_at < cutoff_dt)
                     tmp_f.write(line)
                     tmp_f.write("\n")
 
@@ -765,7 +758,7 @@ def _prune_live_locked(self: SecurityEventLog, cutoff_dt: datetime, keep_days: i
             # Leaving the identity stale would make the next append see a
             # foreign change and re-chain needlessly.
             self._reanchor_now()
-            logger.info("SEL pruned %d entries older than %d days", live_removed, keep_days)
+            logger.info("SEL pruned %d unparseable line(s) from the live log", live_removed)
         else:
             os.unlink(tmp_path)
     except BaseException:
@@ -775,7 +768,43 @@ def _prune_live_locked(self: SecurityEventLog, cutoff_dt: datetime, keep_days: i
         except OSError:
             pass
         raise
-    return live_removed
+    if not aged:
+        return live_removed
+    target = self._next_segment_path()
+    if target is None:
+        return live_removed  # no free name; the next prune retries (see _next_segment_path)
+    size = self._live_size()
+    replace_with_retry(self._path, target)
+    logger.info(
+        "SEL closed %s -> %s: it holds entries older than %d days", self._path, target, keep_days
+    )
+    _open_replacement_log(self, target, size)
+    # A live log idle for the whole window holds nothing recent, so its segment goes now.
+    return live_removed + self._prune_segments_locked(cutoff_dt)
+
+
+def _open_replacement_log(log: SecurityEventLog, target: Path, size: int) -> None:
+    """Start the live log that replaces the one just closed as *target*. Same locks as the rename.
+
+    Anchor on the REPLACEMENT log -- normally absent, so genesis -- and write
+    the rotation record through the guarded append rather than assuming it
+    lands first. Another process can create and append to the replacement in
+    the gap after the rename (it sees a small file, so it never enters the
+    rotation window and never takes this lock). Writing a genesis record
+    blindly would then put TWO records claiming an empty prev_hash in the new
+    log and break its chain from the second line. The guard notices the file
+    already has content and the record chains off it instead, so the rotation
+    record is the first one we could place rather than necessarily line 1.
+    """
+    log._reanchor_if_replaced()
+    try:
+        log._append_chained_locked([log._rotation_event(target, size)])
+    except OSError:
+        # The boundary record is lost but nothing is corrupt: the new log simply
+        # starts without one. _append_chained_locked already rolled the tip back
+        # to what it was, so the next batch chains off a record that is really
+        # on disk.
+        logger.warning("SEL rotation record could not be written", exc_info=True)
 
 
 def _remove_orphan_prune_temps(directory: Path) -> None:

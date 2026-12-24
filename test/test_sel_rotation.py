@@ -12,6 +12,7 @@ fixtures and helpers live in ``sel_helpers.py``.
 
 from __future__ import annotations
 
+import argparse
 import importlib
 import json
 import logging
@@ -34,7 +35,7 @@ from sel_helpers import (  # noqa: F401 -- fixtures are requested by name
 from windows_sim import replace_sharing_violation
 
 import kiro_crew.sel as sel_mod
-from kiro_crew import atomic_write, platform_compat
+from kiro_crew import atomic_write, cli_commands_security, platform_compat
 from kiro_crew import sel as kiro_crew_sel
 from kiro_crew import sel_reader
 from kiro_crew.sel import SecurityEventLog
@@ -1465,9 +1466,11 @@ class TestPruneCannotClobberAConcurrentRotation:
         with replace_sharing_violation(match="security_events.jsonl", times=2) as sim:
             removed = log.prune(keep_days=365)
         assert sim["n"] == 3
-        assert removed >= 3
-        live = (sel_dir / "security_events.jsonl").read_text(encoding="utf-8")
-        assert "old0000" not in live and "seq=950" in live
+        assert removed == 0
+        (segment,) = log._segments_oldest_first()
+        closed = segment.read_text(encoding="utf-8")
+        assert "old0000" in closed and "seq=950" in closed
+        assert "old0000" not in (sel_dir / "security_events.jsonl").read_text(encoding="utf-8")
         assert not list(sel_dir.glob(".sel_prune_*"))
 
     def test_prune_raises_a_rename_held_past_the_retry(self, sel_dir, small_segments, monkeypatch):
@@ -1488,16 +1491,10 @@ class TestPruneCannotClobberAConcurrentRotation:
         assert not list(sel_dir.glob(".sel_prune_*"))
 
     def test_prune_re_anchors_after_replacing_the_live_log(self, sel_dir, small_segments):
-        """The replace changes the inode, so the cached identity must follow.
+        """The live log is a new file after a prune, so the cached identity must follow.
 
-        Note what this does NOT assert. Rewriting the live log orphans the first
-        SURVIVING record's ``prev_hash`` -- it names a record prune just deleted --
-        so a pruned log carries exactly one chain break. That is pre-existing
-        behaviour of the in-place rewrite, not something rotation introduced, and it
-        cannot be repaired by editing the survivor: ``prev_hash`` is covered by the
-        record's own HMAC, so changing it would mean re-signing audit records. The
-        property that must hold is that prune introduces NO FURTHER break -- our
-        next append chains off the rewritten file's real tip.
+        Both the prune and the next append leave the chain intact: the append chains
+        off the new live log's real tip, not the one now in the closed segment.
         """
         log = SecurityEventLog(base_dir=sel_dir, sync=True)
         base = datetime(2020, 1, 1, tzinfo=timezone.utc)
@@ -1513,21 +1510,63 @@ class TestPruneCannotClobberAConcurrentRotation:
         assert log._live_seen == log._live_identity()
         assert log._last_hash == log._read_last_hash()
 
-        total_before, valid_before = log.verify_integrity()
-        orphaned = total_before - valid_before
-        assert (
-            orphaned == 1
-        ), f"expected exactly the known orphaned-first-survivor break, got {orphaned}"
+        total, valid = log.verify_integrity()
+        assert total == valid, "the prune broke the chain"
 
         _fill(log, 1, start=900)
-        total_after, valid_after = log.verify_integrity()
-        assert (
-            total_after - valid_after == orphaned
-        ), "the post-prune append introduced a NEW chain break"
+        total, valid = log.verify_integrity()
+        assert total == valid, "the post-prune append broke the chain"
         last = json.loads(
             (sel_dir / "security_events.jsonl").read_text(encoding="utf-8").strip().splitlines()[-1]
         )
         assert last["resources"] == "seq=900"
+
+
+class TestPruneLeavesTheChainIntact:
+    """A routine prune never makes ``kirocrew security verify`` report tampering."""
+
+    @staticmethod
+    def _straddling_log(sel_dir: Path) -> SecurityEventLog:
+        """Three events from 200 days ago, then three from two days ago."""
+        log = SecurityEventLog(base_dir=sel_dir, sync=True)
+        now = datetime.now(tz=timezone.utc)
+        for age in (200, 2):
+            for i in range(3):
+                stamp = now - timedelta(days=age) + timedelta(seconds=i)
+                log.log(_make_event(event_id=f"d{age}-{i}", timestamp=stamp.isoformat()))
+        return log
+
+    def test_security_verify_reports_a_pruned_log_intact(self, sel_dir, capsys):
+        log = self._straddling_log(sel_dir)
+        assert log.prune(keep_days=90) == 0
+        assert kiro_crew_sel.sel() is log, "precondition: the command reads this log"
+        cli_commands_security._security(argparse.Namespace(sec_action="verify"))
+        assert "HMAC chain intact: 7 entries" in capsys.readouterr().out
+
+    def test_the_closed_segment_ages_out_whole(self, sel_dir):
+        log = self._straddling_log(sel_dir)
+        log.prune(keep_days=90)
+        assert log.prune(keep_days=90) == 0, "a second prune closed the log again"
+        assert len(log._segments_oldest_first()) == 1
+        assert log.prune(keep_days=1) == 6
+        assert log._segments_oldest_first() == []
+        assert log.verify_integrity(detailed=True) == (1, 1, True, "")
+
+    def test_a_head_cut_by_hand_is_still_reported(self, sel_dir):
+        log = self._straddling_log(sel_dir)
+        live = sel_dir / "security_events.jsonl"
+        live.write_bytes(b"".join(live.read_bytes().splitlines(keepends=True)[3:]))
+        log.prune(keep_days=90)
+        assert log.verify_integrity(detailed=True).status == "tampered"
+
+    def test_no_free_segment_name_leaves_the_live_log_alone(self, sel_dir):
+        log = self._straddling_log(sel_dir)
+        live = sel_dir / "security_events.jsonl"
+        before = live.read_bytes()
+        with patch.object(log, "_next_segment_path", return_value=None):
+            assert log.prune(keep_days=90) == 0
+        assert live.read_bytes() == before
+        assert log.verify_integrity() == (6, 6)
 
 
 class TestForeignRotationDoesNotBreakOurChain:
