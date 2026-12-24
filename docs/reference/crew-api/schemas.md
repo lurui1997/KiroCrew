@@ -802,12 +802,12 @@ Create a Bot from one of the App's own agents. The request cannot carry prompt t
 
 | Field | Type | Required | Description |
 |---|---|---|---|
-| `kind` | `entry` | yes |  |
-| `client_name` | string | yes | The app's name as the owner wants to read it in the grant list. |
-| `scopes` | array of string | yes | Scopes that need no entitlement, except bots:chat and bots:wake. An entry grant cannot hold either yet; a body that asks for one is 400 invalid_request and makes nothing. |
+| `kind` | `entry`, `owner_remote` | yes | owner_remote (proposed amendment, 2026-12-22) is the owner's own credential. |
+| `client_name` | string | yes | The app's name, or the program's, as the owner wants to read it in the grant list. |
+| `scopes` | array of string | yes | Scopes that need no entitlement, except bots:chat and bots:wake. An entry grant cannot hold either yet; a body that asks for one is 400 invalid_request and makes nothing. An owner_remote grant holds responses:write, approvals:answer, bots:manage and owner:read only. |
 | `bots` | array of string | no | Bots of this Kiro Crew the app may use. Left out, none. |
 | `chat_titles` | boolean | no | Whether a grant that holds the chat list scope lists titles. Left out, it does. |
-| `expires_in_days` | integer (1 to 365) | no | Left out, 90 (proposal). |
+| `expires_in_days` | integer (1 to 365) | no | Left out, 90 (proposal). For owner_remote, 30 when left out and at most 90. |
 
 ## CreateFileRequest
 
@@ -834,7 +834,7 @@ Rule: support what can be done; refuse with 400 what would change what runs or w
 
 | Field | Type | Required | Description |
 |---|---|---|---|
-| `model` | string | yes | For a delegated credential: the template id of the app's capability bundle, \<client_id>/\<bundle.agent.id>, or a bot id in the grant's bots. The owner may also pass a template name. Anything else gets 404 model_not_found. |
+| `model` | string | yes | For a delegated credential: the template id of the app's capability bundle, \<client_id>/\<bundle.agent.id>, or a bot id in the grant's bots. The owner, and a remote owner credential, may pass any Bot or template name. Anything else gets 404 model_not_found. |
 | `input` | string or array of [InputItem](schemas.md#inputitem) | yes |  |
 | `instructions` | string | no | Appended after the agent's own prompt; cannot replace it. |
 | `conversation` | string | no | Omit to create a new conversation. |
@@ -1047,7 +1047,7 @@ Client-side tool. Needs the `client_tools` capability and must match the tool of
 | `quota` | [Quota](schemas.md#quota) | no |  |
 | `usage_7d` | array of object | no |  |
 | `monitor` | object | no |  |
-| `kind` | `remote`, `local`, `installed`, `entry` | no | remote: issued by the Kiro authorization service; local: local authorization, issued by this gateway. installed (installed Apps amendment, accepted 2026-12-10): made by this gateway when the owner turned an installed App on; no request can choose it. Its client_id is the App's name. entry (proposed amendment, 2026-12-14): made by this gateway when the host owner gave an app on another machine a grant with POST /v1/crew/owner/grants; its client_id is ent_ and 16 random characters, and its token is honoured on the entry port only. |
+| `kind` | `remote`, `local`, `installed`, `entry`, `owner_remote` | no | remote: issued by the Kiro authorization service; local: local authorization, issued by this gateway. installed (installed Apps amendment, accepted 2026-12-10): made by this gateway when the owner turned an installed App on; no request can choose it. Its client_id is the App's name. owner_remote (proposed amendment, 2026-12-22): the owner's own credential for a program on another machine, made with POST /v1/crew/owner/grants on this machine only. entry (proposed amendment, 2026-12-14): made by this gateway when the host owner gave an app on another machine a grant with POST /v1/crew/owner/grants; its client_id is ent_ and 16 random characters, and its token is honoured on the entry port only. |
 | `namespace` | string | no | Stored on every record of local authorization; one fixed value, `default`, today. |
 | `expires_at` | integer or null | no | A local grant only: the latest the grant can last, in Unix seconds. It ends, and leaves the list, earlier when its refresh token runs out unused. Null for an installed App's grant, which lasts while the App is installed (installed Apps amendment, accepted 2026-12-10). |
 
@@ -1057,8 +1057,8 @@ The owner's recorded Bot selection, returned by the grants list; GET /v1/crew/bo
 
 | Field | Type | Required | Description |
 |---|---|---|---|
-| `mode` | `selected`, `app_created`, `all` | yes | selected: the ones the user ticked; app_created: only the ones this app created; all: every Bot (a restricted range: the consent page lists each Bot by name, and when a Bot added later enters the range the instance stream sends a notice). |
-| `ids` | array of string | no | With mode selected, the bot ids the user ticked; empty means no Bot may be used. With the other modes, the Bots currently in the range (read only). |
+| `mode` | `selected`, `app_created`, `all` | yes | selected: the ones the user ticked; app_created: only the ones this app created; all: every Bot (a restricted range: the consent page lists each Bot by name, and when a Bot added later enters the range the instance stream sends a notice). An owner_remote grant is always all, with no such page or notice: its scopes alone say what it may do with a Bot (proposed amendment, 2026-12-22). |
+| `ids` | array of string | no | With mode selected, the bot ids the user ticked; empty means no Bot may be used. With the other modes, the Bots currently in the range (read only). Left out for an owner_remote grant. |
 | `app_created_ids` | array of string | no | With mode selected, the Bots this app created that it may use as well, none of them ticked by the user (read only). Present only when there are any (amendment, 2026-12-22, proposed). |
 
 ## GrantList
@@ -1255,7 +1255,7 @@ Paged list. Page by id cursor: the next page passes `after=last_id`.
 
 ## McpApprovalRequestItem
 
-The id is the instance-wide approval id. Amendment, 2026-12-18, proposed: in a turn's output an app credential gets `name` as in McpCallItem and an empty `arguments`. `approval_url` is not given yet.
+The id is the instance-wide approval id. Amendment, 2026-12-18, proposed: in a turn's output an app credential gets `name` as in McpCallItem and an empty `arguments`; a remote owner credential gets both as the owner does. `approval_url` is not given yet.
 
 | Field | Type | Required | Description |
 |---|---|---|---|
@@ -1290,7 +1290,7 @@ The user's own credential (Owner) only. A delegated credential and the embed cre
 
 ## McpCallItem
 
-Arguments and output are summaries only, as in the crew log. A delegated credential sees only its own connector's tool names; built-in tools show as "internal tool". Amendment, 2026-12-16, proposed - in the machine owner's chat items (GET /v1/crew/chats/{chat_id}/items) they are the full texts the dashboard shows the owner, redacted as it redacts them, and server_label is builtin for the agent's own tools. Amendment, 2026-12-18, proposed - in a turn's live output (POST /v1/responses; the stored response keeps no tool item) the machine owner gets the same texts as in the chat items. Tool and approval texts there are also redacted as reply text is, whatever the dashboard's redaction setting, before they are cut or counted; a cut never splits a redaction marker. An app credential gets `name` only when the engine named the tool, never the call's title, which the model can write, and "internal tool" otherwise; `arguments` is empty and `output` is null, since both can hold what the Bot read on the owner's machine. For the owner the arguments and outputs of one turn hold at most 1 MiB together, counted as the bytes of their JSON text as written (ASCII, with every other character escaped), the most reply a stored response keeps; a text past it is cut and ends with " [cut]", the mark counted too, or is empty when no room is left. Its `server_label` is as the owner's. `error` is null, because no part of a turn says a call was refused.
+Arguments and output are summaries only, as in the crew log. A delegated credential sees only its own connector's tool names; built-in tools show as "internal tool". Amendment, 2026-12-16, proposed - in the machine owner's chat items (GET /v1/crew/chats/{chat_id}/items) they are the full texts the dashboard shows the owner, redacted as it redacts them, and server_label is builtin for the agent's own tools. Amendment, 2026-12-18, proposed - in a turn's live output (POST /v1/responses; the stored response keeps no tool item) the machine owner gets the same texts as in the chat items. Tool and approval texts there are also redacted as reply text is, whatever the dashboard's redaction setting, before they are cut or counted; a cut never splits a redaction marker. An app credential gets `name` only when the engine named the tool, never the call's title, which the model can write, and "internal tool" otherwise; `arguments` is empty and `output` is null, since both can hold what the Bot read on the owner's machine. For the owner the arguments and outputs of one turn hold at most 1 MiB together, counted as the bytes of their JSON text as written (ASCII, with every other character escaped), the most reply a stored response keeps; a text past it is cut and ends with " [cut]", the mark counted too, or is empty when no room is left. Its `server_label` is as the owner's. `error` is null, because no part of a turn says a call was refused. Proposed amendment, 2026-12-22 - a remote owner credential (RFC, "Remote owner credential") gets the live output of its own turns as the owner does.
 
 | Field | Type | Required | Description |
 |---|---|---|---|
@@ -1621,7 +1621,7 @@ The POST /api/agents fields a register may set. The path names the Bot, a new Bo
 
 | Field | Type | Required | Description |
 |---|---|---|---|
-| `kiro_agent` | string | no | The agent the Bot boots from. Required when the Bot is created. |
+| `kiro_agent` | string | no | The agent the Bot boots from. Required when the Bot is created, except from a remote owner credential, which may not send it. |
 | `model` | string | no |  |
 | `reasoning_effort` | string | no |  |
 | `approval_mode` | string | no |  |
@@ -1758,6 +1758,12 @@ Reasoning summary (phase 2). Present only when the request carries reasoning.sum
 | Field | Type | Required | Description |
 |---|---|---|---|
 | `results` | array of object | yes |  |
+
+## RenewGrantRequest
+
+| Field | Type | Required | Description |
+|---|---|---|---|
+| `expires_in_days` | integer (1 to 90) | no | Days from now until the grant ends. Left out, 30. |
 
 ## Response
 

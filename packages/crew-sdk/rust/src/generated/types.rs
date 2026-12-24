@@ -2517,20 +2517,21 @@ pub struct CreateEntryGrantRequest {
         skip_serializing_if = "::std::option::Option::is_none"
     )]
     pub chat_titles: ::std::option::Option<bool>,
-    #[doc = "The app's name as the owner wants to read it in the grant list."]
+    #[doc = "The app's name, or the program's, as the owner wants to read it in the grant list."]
     pub client_name: CreateEntryGrantRequestClientName,
-    #[doc = "Left out, 90 (proposal)."]
+    #[doc = "Left out, 90 (proposal). For owner_remote, 30 when left out and at most 90."]
     #[serde(
         default,
         deserialize_with = "::json_serde::deserialize_some",
         skip_serializing_if = "::std::option::Option::is_none"
     )]
     pub expires_in_days: ::std::option::Option<::std::num::NonZeroU64>,
+    #[doc = "owner_remote (proposed amendment, 2026-12-22) is the owner's own credential."]
     pub kind: CreateEntryGrantRequestKind,
-    #[doc = "Scopes that need no entitlement, except bots:chat and bots:wake. An entry grant cannot hold either yet; a body that asks for one is 400 invalid_request and makes nothing."]
+    #[doc = "Scopes that need no entitlement, except bots:chat and bots:wake. An entry grant cannot hold either yet; a body that asks for one is 400 invalid_request and makes nothing. An owner_remote grant holds responses:write, approvals:answer, bots:manage and owner:read only."]
     pub scopes: ::std::vec::Vec<CreateEntryGrantRequestScopesItem>,
 }
-#[doc = "The app's name as the owner wants to read it in the grant list."]
+#[doc = "The app's name, or the program's, as the owner wants to read it in the grant list."]
 #[derive(:: serde :: Serialize, Clone, Debug, Eq, Hash, PartialEq,)]
 #[serde(transparent)]
 pub struct CreateEntryGrantRequestClientName(::std::string::String);
@@ -2587,7 +2588,7 @@ impl<'de> ::serde::Deserialize<'de> for CreateEntryGrantRequestClientName {
             })
     }
 }
-#[doc = "`CreateEntryGrantRequestKind`"]
+#[doc = "owner_remote (proposed amendment, 2026-12-22) is the owner's own credential."]
 #[derive(
     :: serde :: Deserialize,
     :: serde :: Serialize,
@@ -2601,6 +2602,8 @@ impl<'de> ::serde::Deserialize<'de> for CreateEntryGrantRequestClientName {
 pub enum CreateEntryGrantRequestKind {
     #[serde(rename = "entry")]
     Entry,
+    #[serde(rename = "owner_remote")]
+    OwnerRemote,
 }
 impl ::std::convert::TryFrom<&str> for CreateEntryGrantRequestKind {
     type Error = self::error::ConversionError;
@@ -2620,6 +2623,7 @@ impl ::std::fmt::Display for CreateEntryGrantRequestKind {
     fn fmt(&self, f: &mut ::std::fmt::Formatter<'_>) -> ::std::fmt::Result {
         match *self {
             Self::Entry => f.write_str("entry"),
+            Self::OwnerRemote => f.write_str("owner_remote"),
         }
     }
 }
@@ -2628,6 +2632,7 @@ impl ::std::str::FromStr for CreateEntryGrantRequestKind {
     fn from_str(value: &str) -> ::std::result::Result<Self, self::error::ConversionError> {
         match value {
             "entry" => Ok(Self::Entry),
+            "owner_remote" => Ok(Self::OwnerRemote),
             _ => Err("invalid value".into()),
         }
     }
@@ -2981,7 +2986,7 @@ pub struct CreateResponseRequest {
         skip_serializing_if = "::std::option::Option::is_none"
     )]
     pub metadata: ::std::option::Option<Metadata>,
-    #[doc = "For a delegated credential: the template id of the app's capability bundle, <client_id>/<bundle.agent.id>, or a bot id in the grant's bots. The owner may also pass a template name. Anything else gets 404 model_not_found."]
+    #[doc = "For a delegated credential: the template id of the app's capability bundle, <client_id>/<bundle.agent.id>, or a bot id in the grant's bots. The owner, and a remote owner credential, may pass any Bot or template name. Anything else gets 404 model_not_found."]
     pub model: ::std::string::String,
     #[doc = "Either this or conversation; if both are given they must point to the same conversation, else 400."]
     #[serde(
@@ -4230,7 +4235,7 @@ pub struct Grant {
     )]
     pub grant_type: ::std::option::Option<::std::string::String>,
     pub id: ::std::string::String,
-    #[doc = "remote: issued by the Kiro authorization service; local: local authorization, issued by this gateway. installed (installed Apps amendment, accepted 2026-12-10): made by this gateway when the owner turned an installed App on; no request can choose it. Its client_id is the App's name. entry (proposed amendment, 2026-12-14): made by this gateway when the host owner gave an app on another machine a grant with POST /v1/crew/owner/grants; its client_id is ent_ and 16 random characters, and its token is honoured on the entry port only. Known values: remote, local, installed, entry. Open set: a later server may send others."]
+    #[doc = "remote: issued by the Kiro authorization service; local: local authorization, issued by this gateway. installed (installed Apps amendment, accepted 2026-12-10): made by this gateway when the owner turned an installed App on; no request can choose it. Its client_id is the App's name. owner_remote (proposed amendment, 2026-12-22): the owner's own credential for a program on another machine, made with POST /v1/crew/owner/grants on this machine only. entry (proposed amendment, 2026-12-14): made by this gateway when the host owner gave an app on another machine a grant with POST /v1/crew/owner/grants; its client_id is ent_ and 16 random characters, and its token is honoured on the entry port only. Known values: remote, local, installed, entry, owner_remote. Open set: a later server may send others."]
     #[serde(
         default,
         deserialize_with = "::json_serde::deserialize_some",
@@ -4343,10 +4348,10 @@ pub struct GrantBots {
     #[doc = "With mode selected, the Bots this app created that it may use as well, none of them ticked by the user (read only). Present only when there are any (amendment, 2026-12-22, proposed)."]
     #[serde(skip_serializing_if = "::std::option::Option::is_none")]
     pub app_created_ids: ::std::option::Option<::std::vec::Vec<::std::string::String>>,
-    #[doc = "With mode selected, the bot ids the user ticked; empty means no Bot may be used. With the other modes, the Bots currently in the range (read only)."]
+    #[doc = "With mode selected, the bot ids the user ticked; empty means no Bot may be used. With the other modes, the Bots currently in the range (read only). Left out for an owner_remote grant."]
     #[serde(skip_serializing_if = "::std::option::Option::is_none")]
     pub ids: ::std::option::Option<::std::vec::Vec<::std::string::String>>,
-    #[doc = "selected: the ones the user ticked; app_created: only the ones this app created; all: every Bot (a restricted range: the consent page lists each Bot by name, and when a Bot added later enters the range the instance stream sends a notice). Known values: selected, app_created, all. Open set: a later server may send others."]
+    #[doc = "selected: the ones the user ticked; app_created: only the ones this app created; all: every Bot (a restricted range: the consent page lists each Bot by name, and when a Bot added later enters the range the instance stream sends a notice). An owner_remote grant is always all, with no such page or notice: its scopes alone say what it may do with a Bot (proposed amendment, 2026-12-22). Known values: selected, app_created, all. Open set: a later server may send others."]
     pub mode: ::std::string::String,
     /// Fields the spec does not list, as the server sent them.
     #[serde(flatten)]
@@ -6200,7 +6205,7 @@ impl ::std::str::FromStr for ListEnvelopeObject {
         }
     }
 }
-#[doc = "The id is the instance-wide approval id. Amendment, 2026-12-18, proposed: in a turn's output an app credential gets `name` as in McpCallItem and an empty `arguments`. `approval_url` is not given yet."]
+#[doc = "The id is the instance-wide approval id. Amendment, 2026-12-18, proposed: in a turn's output an app credential gets `name` as in McpCallItem and an empty `arguments`; a remote owner credential gets both as the owner does. `approval_url` is not given yet."]
 #[derive(
     :: serde :: Deserialize,
     :: serde :: Serialize,
@@ -6386,7 +6391,7 @@ impl ::std::str::FromStr for McpApprovalResponseInputType {
         }
     }
 }
-#[doc = "Arguments and output are summaries only, as in the crew log. A delegated credential sees only its own connector's tool names; built-in tools show as \"internal tool\". Amendment, 2026-12-16, proposed - in the machine owner's chat items (GET /v1/crew/chats/{chat_id}/items) they are the full texts the dashboard shows the owner, redacted as it redacts them, and server_label is builtin for the agent's own tools. Amendment, 2026-12-18, proposed - in a turn's live output (POST /v1/responses; the stored response keeps no tool item) the machine owner gets the same texts as in the chat items. Tool and approval texts there are also redacted as reply text is, whatever the dashboard's redaction setting, before they are cut or counted; a cut never splits a redaction marker. An app credential gets `name` only when the engine named the tool, never the call's title, which the model can write, and \"internal tool\" otherwise; `arguments` is empty and `output` is null, since both can hold what the Bot read on the owner's machine. For the owner the arguments and outputs of one turn hold at most 1 MiB together, counted as the bytes of their JSON text as written (ASCII, with every other character escaped), the most reply a stored response keeps; a text past it is cut and ends with \" [cut]\", the mark counted too, or is empty when no room is left. Its `server_label` is as the owner's. `error` is null, because no part of a turn says a call was refused."]
+#[doc = "Arguments and output are summaries only, as in the crew log. A delegated credential sees only its own connector's tool names; built-in tools show as \"internal tool\". Amendment, 2026-12-16, proposed - in the machine owner's chat items (GET /v1/crew/chats/{chat_id}/items) they are the full texts the dashboard shows the owner, redacted as it redacts them, and server_label is builtin for the agent's own tools. Amendment, 2026-12-18, proposed - in a turn's live output (POST /v1/responses; the stored response keeps no tool item) the machine owner gets the same texts as in the chat items. Tool and approval texts there are also redacted as reply text is, whatever the dashboard's redaction setting, before they are cut or counted; a cut never splits a redaction marker. An app credential gets `name` only when the engine named the tool, never the call's title, which the model can write, and \"internal tool\" otherwise; `arguments` is empty and `output` is null, since both can hold what the Bot read on the owner's machine. For the owner the arguments and outputs of one turn hold at most 1 MiB together, counted as the bytes of their JSON text as written (ASCII, with every other character escaped), the most reply a stored response keeps; a text past it is cut and ends with \" [cut]\", the mark counted too, or is empty when no room is left. Its `server_label` is as the owner's. `error` is null, because no part of a turn says a call was refused. Proposed amendment, 2026-12-22 - a remote owner credential (RFC, \"Remote owner credential\") gets the live output of its own turns as the owner does."]
 #[derive(:: serde :: Deserialize, :: serde :: Serialize, Clone, Debug, Eq, PartialEq)]
 pub struct McpCallItem {
     #[doc = "Summary."]
@@ -8549,7 +8554,7 @@ pub struct OwnerBotRegister {
         skip_serializing_if = "::std::option::Option::is_none"
     )]
     pub display_name: ::std::option::Option<::std::string::String>,
-    #[doc = "The agent the Bot boots from. Required when the Bot is created."]
+    #[doc = "The agent the Bot boots from. Required when the Bot is created, except from a remote owner credential, which may not send it."]
     #[serde(
         default,
         deserialize_with = "::json_serde::deserialize_some",
@@ -9272,6 +9277,28 @@ pub struct RecallResultResultsItem {
     /// Fields the spec does not list, as the server sent them.
     #[serde(flatten)]
     pub extra: ::serde_json::Map<::std::string::String, ::serde_json::Value>,
+}
+#[doc = "`RenewGrantRequest`"]
+#[derive(
+    :: serde :: Deserialize,
+    :: serde :: Serialize,
+    Clone,
+    Copy,
+    Debug,
+    Default,
+    Eq,
+    Hash,
+    PartialEq,
+)]
+#[serde(deny_unknown_fields)]
+pub struct RenewGrantRequest {
+    #[doc = "Days from now until the grant ends. Left out, 30."]
+    #[serde(
+        default,
+        deserialize_with = "::json_serde::deserialize_some",
+        skip_serializing_if = "::std::option::Option::is_none"
+    )]
+    pub expires_in_days: ::std::option::Option<::std::num::NonZeroU64>,
 }
 #[doc = "Retention: stored responses (with the stream events used to resume), the event index, resolved approvals and uploaded files are all kept 30 days by default; the owner can set `crew_api.retention_days` in the crew settings to 1 to 365 days. Deleting a conversation deletes its responses and events. After the retention period GET returns 404 not_found. Amendment, 2026-11-25, accepted by a maintainer on 2026-12-02: the `crew_api.retention_days` setting is not built yet; a response is kept 30 days."]
 #[derive(:: serde :: Deserialize, :: serde :: Serialize, Clone, Debug, PartialEq)]
