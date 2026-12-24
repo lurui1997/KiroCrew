@@ -42,6 +42,51 @@ class _KeyMasked(_Writer):
         raise RuntimeError("SEL key too short: trust/sel_hmac.key is masked")
 
 
+def test_a_failed_key_migration_gives_no_route_and_masks_no_stale_path(
+    app_env, tmp_path, monkeypatch
+) -> None:
+    """A legacy key that did not move stays at the legacy path, and a sibling can move it later.
+
+    The mask would then name a path the key leaves, so the spawn gets neither the route nor a
+    mask: the backend keeps the writer and the key it has always had.
+    """
+    import os
+
+    import kiro_crew.apps.backend as bmod
+    from kiro_crew.sel import SecurityEventLog
+
+    _install_plain(tmp_path, _APP)
+    write_app_secret(_APP, "per-app-secret")
+    legacy = tmp_path / "sel-home" / "sel_hmac.key"
+    legacy.parent.mkdir(parents=True)
+    legacy.write_bytes(b"K" * 32)
+    real_replace = os.replace
+
+    def _refuse_the_key_move(src: Any, dst: Any, *a: Any, **kw: Any) -> None:
+        if str(src).endswith("sel_hmac.key"):
+            raise OSError("read-only file system")
+        real_replace(src, dst, *a, **kw)
+
+    monkeypatch.setattr(os, "replace", _refuse_the_key_move)
+    monkeypatch.setattr(SecurityEventLog, "_instance", None)
+    monkeypatch.setattr(SecurityEventLog, "_initialized", False)
+    SecurityEventLog(base_dir=legacy.parent, sync=True)  # the migration fails: the key stays put
+    assert sel_hmac_key_path() == legacy, "setup: the migration must have failed"
+    seen = _spy_spawn(bmod, monkeypatch)  # marker, origin and secret are all present
+    captured: dict[str, dict[str, str]] = {}
+
+    def _popen(*_a: Any, **kw: Any) -> None:
+        captured["env"] = dict(kw.get("env") or {})
+        raise OSError("stop before the real spawn")
+
+    monkeypatch.setattr(bmod.subprocess, "Popen", _popen)
+    bmod.start_app_backend(_APP)
+
+    assert captured["env"].get("KIROCREW_GATEWAY_ORIGIN"), "the origin still goes to the app"
+    assert "KIROCREW_SEL_ROUTE" not in captured["env"]
+    assert str(legacy) not in seen["hidden"] and str(sel_hmac_key_path()) not in seen["hidden"]
+
+
 def test_audit_log_from_a_backend_with_a_route_but_no_owner_marker_lands_as_a_row(
     app_env, tmp_path, monkeypatch
 ) -> None:

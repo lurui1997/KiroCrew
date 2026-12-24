@@ -73,6 +73,7 @@ from kiro_crew.sandbox import (  # noqa: F401 -- app_backend_secret_mask_targets
     run_limited,
     wrap_argv,
 )
+from kiro_crew.sel import _TRUST_SUBDIR as _SEL_TRUST_SUBDIR
 from kiro_crew.sel import sel
 from kiro_crew.sel import sel_hmac_key_path as _sel_hmac_key_path
 from kiro_crew.subprocess_utf8 import UTF8_TEXT
@@ -972,11 +973,29 @@ def _start_app_backend_body(app_name: str, manifest: Any) -> AppProcess | None:
     # subjects (``validate_app_secret``), so an app that carries one keeps the old writer.
     from kiro_crew.shared_crew.owner import LOCAL_BOOTSTRAP_SUBJECTS
 
+    # The mask names the key's path as it is NOW. The log's init runs the migration of a
+    # legacy key into ``trust/``; where it failed, the key stays at the legacy path and a
+    # sibling that finishes the move later would put it where this spawn's mask does not
+    # reach. So the route and the mask need the key already at its ``trust/`` path.
+    _key_migrated = False
+    if _has_marker and gateway_origin and _proxy_secret:
+        try:
+            sel()  # constructing the log runs the migration
+            _key_migrated = _sel_hmac_key_path().parent.name == _SEL_TRUST_SUBDIR
+        except Exception:  # noqa: BLE001 - the old writer and the readable key stay
+            logger.warning("App %s: the SEL key could not be located", app_name, exc_info=True)
+        if not _key_migrated:
+            logger.warning(
+                "App %s: the SEL key is not at its trust path (a legacy key that did not "
+                "migrate), so no audit route and no key mask for this spawn",
+                app_name,
+            )
     if (
         _has_marker
         and app_name not in LOCAL_BOOTSTRAP_SUBJECTS
         and gateway_origin
         and _proxy_secret
+        and _key_migrated
     ):
         env[KIROCREW_SEL_ROUTE_ENV] = "1"
     else:
