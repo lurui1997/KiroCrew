@@ -419,6 +419,7 @@ _LAUNCHER_PLAN_GOLDEN: dict[str, Any] = {
         "<ROOT>/op/.kirocrew/mcp/resolved",
         "<ROOT>/op/.kiro/agents",
         "<ROOT>/op/.kiro/mates/migrated.json",
+        "<ROOT>/op/.kiro/mates/revoked-approvals.json",
     ],
     "writable_dirs": ["<ROOT>/crew/run/mcp-tmp/probe-x"],
     "sensitive_files": [
@@ -770,6 +771,9 @@ _PROFILE_GOLDEN = """\
 (deny file-write* (literal "<ROOT>/op/.kiro/mates/migrated.json"))
 (deny file-write* (subpath "<ROOT>/op/.kiro/mates/migrated.json"))
 (deny file-link (subpath "<ROOT>/op/.kiro/mates/migrated.json"))
+(deny file-write* (literal "<ROOT>/op/.kiro/mates/revoked-approvals.json"))
+(deny file-write* (subpath "<ROOT>/op/.kiro/mates/revoked-approvals.json"))
+(deny file-link (subpath "<ROOT>/op/.kiro/mates/revoked-approvals.json"))
 (deny file-read* (literal "<ROOT>/op/.npmrc"))
 (deny file-write-unlink (literal "<ROOT>/op/.npmrc"))
 (deny file-link (literal "<ROOT>/op/.npmrc"))

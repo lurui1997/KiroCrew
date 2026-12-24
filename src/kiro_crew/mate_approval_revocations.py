@@ -30,16 +30,27 @@ class RevocationsUnreadable(Exception):
     """The revoked-approvals record exists but cannot be read as one."""
 
 
-def _read() -> dict[str, list[str]]:
+def _journal() -> Path:
+    from kiro_crew.member_records import records_root
+
+    return records_root() / "revoked-approvals.next.json"
+
+
+def _read(path: Path, *, journal: bool = False) -> dict[str, list[str]]:
     try:
-        raw = json.loads(_path().read_text(encoding="utf-8"))
+        raw = json.loads(path.read_text(encoding="utf-8"))
     except FileNotFoundError:
-        return {}
+        raise  # the caller decides what an absent file means
     except (OSError, ValueError) as exc:
-        logger.warning("revoked-approvals.json is unreadable", exc_info=True)
-        raise RevocationsUnreadable("revoked-approvals.json is unreadable") from exc
+        logger.warning("%s is unreadable", path.name, exc_info=True)
+        raise RevocationsUnreadable(f"{path.name} is unreadable") from exc
     if not isinstance(raw, dict):
-        raise RevocationsUnreadable("revoked-approvals.json is not an object")
+        raise RevocationsUnreadable(f"{path.name} is not an object")
+    if journal and not all(
+        isinstance(rows, list) and all(isinstance(row, str) for row in rows)
+        for rows in raw.values()
+    ):
+        raise RevocationsUnreadable(f"{path.name} contains invalid approvals")
     return {
         k: [r for r in v if isinstance(r, str)]
         for k, v in raw.items()
@@ -47,12 +58,33 @@ def _read() -> dict[str, list[str]]:
     }
 
 
+def _read_record() -> dict[str, list[str]]:
+    path = _path()
+    try:
+        return _read(path)
+    except FileNotFoundError:
+        return {}
+    except RevocationsUnreadable:
+        pass
+    try:
+        return _read(_journal(), journal=True)
+    except (FileNotFoundError, RevocationsUnreadable):
+        # The writer may have finished the primary and removed the journal meanwhile.
+        try:
+            return _read(path)
+        except FileNotFoundError as exc:
+            raise RevocationsUnreadable(f"{path.name} disappeared during recovery") from exc
+
+
 def revoked(file_id: str) -> list[str]:
     """The approvals revoked for crewmate file *file_id*, ``[]`` when none. Blocking.
 
     Raises :class:`RevocationsUnreadable` when the record exists but cannot be read.
+    A reader that sees a cut-off save uses the journal without changing either file.
     """
-    return list(_read().get(file_id, [])) if file_id else []
+    if not file_id:
+        return []
+    return list(_read_record().get(file_id, []))
 
 
 def record(file_id: str, removed: list[str], added: list[str]) -> None:
@@ -60,12 +92,14 @@ def record(file_id: str, removed: list[str], added: list[str]) -> None:
 
     Returns once the record and its directory entry are on disk. Raises
     :class:`RevocationsUnreadable` rather than overwrite a record it cannot read.
+    Callers serialize saves with ``agents_spec_lock``. Journal before rewriting in
+    place: a running Linux sandbox bind-mounts the inode read-only.
     """
     if not file_id or not (removed or added):
         return
-    from kiro_crew.atomic_write import atomic_write, fsync_dir
+    from kiro_crew.atomic_write import atomic_write, fsync_dir, rewrite_in_place
 
-    data = _read()
+    data = _read_record()
     current = [r for r in data.get(file_id, []) if r not in set(added)]
     current = list(dict.fromkeys([*current, *removed]))
     if current:
@@ -75,8 +109,14 @@ def record(file_id: str, removed: list[str], added: list[str]) -> None:
     path = _path()
     path.parent.mkdir(parents=True, exist_ok=True)
     text = json.dumps(data, indent=2, sort_keys=True) + "\n"
-    atomic_write(path, text, restrict_to_owner=True, fsync=True)
+    journal = _journal()
+    journal.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+    fsync_dir(journal.parent.parent)  # The records directory itself may be new.
+    atomic_write(journal, text, restrict_to_owner=True, fsync=True)
+    fsync_dir(journal.parent)  # Persist the rename before truncating the primary.
+    rewrite_in_place(path, text, restrict_to_owner=True)
     fsync_dir(path.parent)
+    journal.unlink(missing_ok=True)
 
 
 def changed_approvals(

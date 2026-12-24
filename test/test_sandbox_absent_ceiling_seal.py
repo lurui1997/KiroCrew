@@ -412,7 +412,7 @@ class TestSealAppliesToAPreviouslyAbsentCeiling:
         One that cannot be created would stay writable inside the sandbox, so the spawn
         is refused; one this spawn created is required, so the launcher refuses it gone.
         """
-        (ledger,) = sandbox._resolved_mate_ledger_targets()
+        ledger = sandbox._resolved_mate_ledger_targets()[0]
         assert ledger.startswith(str(tmp_path) + os.sep)
         assert os.path.isdir(os.path.dirname(os.path.dirname(ledger)))
         assert not os.path.lexists(ledger)
