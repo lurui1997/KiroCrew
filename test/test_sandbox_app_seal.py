@@ -20,6 +20,7 @@ import os
 import sys
 from collections.abc import Iterator
 from pathlib import Path
+from typing import Any
 
 import pytest
 
@@ -207,14 +208,19 @@ def test_a_rule_holding_a_stand_in_root_withholds_no_data_exception(crew: Path) 
     assert str(a / "data") not in open_
 
 
-def test_an_unlistable_apps_folder_fails_the_spawn_closed(crew: Path) -> None:
-    if os.geteuid() == 0:  # in the body: Windows has no geteuid at collection
-        pytest.skip("root lists any folder")
+def test_an_unlistable_apps_folder_fails_the_spawn_closed(
+    crew: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A listing error other than "no apps" raises, so the spawn never runs unsealed."""
     _app(crew, "alpha")
-    apps = crew / "apps"
-    apps.chmod(0o300)
-    try:
-        with pytest.raises(OSError):
-            sandbox._spawn_plan(sandbox_plan.BACKEND_NAMESPACE, "standard")
-    finally:
-        apps.chmod(0o700)
+    real_scandir = os.scandir
+    apps = str(crew / "apps")
+
+    def scandir(path: Any = ".") -> Any:
+        if isinstance(path, (str, os.PathLike)) and os.fspath(path) == apps:
+            raise PermissionError(13, "Permission denied", apps)
+        return real_scandir(path)
+
+    monkeypatch.setattr(os, "scandir", scandir)
+    with pytest.raises(PermissionError):
+        sandbox._spawn_plan(sandbox_plan.BACKEND_NAMESPACE, "standard")
