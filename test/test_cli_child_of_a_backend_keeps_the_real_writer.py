@@ -1,9 +1,9 @@
 """The kirocrew CLI, run by an app backend that never loaded the audit client, keeps the real writer.
 
 A backend hands its children the spawn marker, its name, the gateway origin, its secret and
-the route signal. The first process to ask for the route client claims it, so a CLI child of
-a backend that never imported ``apps/sel_client`` (any non-Python backend) used to claim it
-and get a client with no ``verify_integrity``. The CLI entrypoint never owns the client.
+the route signal. The first process to ask for the route client claims it. A CLI child of
+a backend that never imported ``apps/sel_client`` (any non-Python backend) would claim it
+and get a client with no ``verify_integrity``, so the CLI entrypoint never owns the client.
 """
 
 from __future__ import annotations
