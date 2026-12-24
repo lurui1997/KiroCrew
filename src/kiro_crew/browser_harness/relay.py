@@ -369,6 +369,8 @@ class CdpRelay:
         self._open_tags: dict[str, str] = {}
         #: Session key -> the browser context its tabs open in (per-chat isolation).
         self._session_contexts: dict[str, str] = {}
+        #: How many per-chat contexts Chrome has been asked for and not yet named.
+        self._contexts_opening = 0
 
         #: Popup target -> the agent target that opened it (see the module doc).
         self._openers: dict[str, str] = {}
@@ -630,6 +632,10 @@ class CdpRelay:
         """Every open per-chat context on this connection."""
         return list(self._session_contexts.values())
 
+    def opening(self) -> bool:
+        """Whether a chat's context or tab is being made: neither is listed yet."""
+        return bool(self._contexts_opening or self._naming)
+
     async def ensure_session_context(self, key: str) -> tuple[str, bool]:
         """The browser context *key*'s tabs open in; and whether it was created just now.
 
@@ -639,7 +645,11 @@ class CdpRelay:
         existing = self._session_contexts.get(key)
         if existing:
             return existing, False
-        created = await self.send("Target.createBrowserContext", {"disposeOnDetach": True})
+        self._contexts_opening += 1
+        try:
+            created = await self.send("Target.createBrowserContext", {"disposeOnDetach": True})
+        finally:
+            self._contexts_opening -= 1
         context = str(created.get("browserContextId") or "")
         if not context:
             raise RuntimeError("the browser created no context for this session")

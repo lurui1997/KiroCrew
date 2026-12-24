@@ -76,6 +76,12 @@ class _Relay:
     def agent_targets(self) -> list[str]:
         return []
 
+    def session_context_ids(self) -> list[str]:
+        return []
+
+    def opening(self) -> bool:
+        return False
+
 
 class _Provider:
     """An edition credential provider with a name, a fingerprint and defaults."""
