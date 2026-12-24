@@ -238,9 +238,13 @@ async def _note_cycle_failure(
       ends.
 
     A spent usage limit (the ``usage_limit`` tag, read with ``getattr`` like the
-    others) is charged as ``spent_limit``: no cycle can pass it before it resets,
-    so the service charges the whole streak and the loop stands down before its
-    next cycle rather than after five failed ones.
+    others) whose reset is known (``usage_limit_pause.limit_reset_at``) is a wait,
+    not a fault, and is not charged: the fire path holds the loop's wakes until the
+    reset (``limit_continue.holds_unattended_wake``), and the first wake after it
+    resumes the chat. One whose reset is unknown is charged as ``spent_limit``: no
+    cycle can pass it, and nothing says when one could, so the service charges the
+    whole streak and the loop stands down before its next cycle rather than after
+    five failed ones.
 
     Scoped to the fired loop by BOTH its id (``loop_id``) AND its config
     generation (``expected_generation``), captured at fire time, so neither a
@@ -270,6 +274,10 @@ async def _note_cycle_failure(
     if not loop_id:
         # No fired loop identity (not a real self-wake fire): nothing to scope
         # the charge to, so there is nothing to record.
+        return
+    from kiro_crew.usage_limit_pause import limit_reset_at
+
+    if limit_reset_at(exc) is not None:
         return
     try:
         from kiro_crew.autonudge import (

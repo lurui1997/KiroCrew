@@ -17,7 +17,9 @@ from a small record apart from the wait, so a Cancel that reaches the gateway af
 wait ended still learns the continue went ahead. A message typed meanwhile, a
 closed chat, a turn already running, a conductor mode "Pause all" holding the
 chat, a relay archive or a gateway shutting down makes it do nothing. Nothing is
-armed unless a person presses the button.
+armed unless a person presses the button. An AutoNudge wake starts no turn in a
+chat that ends on such a row until the reset (:func:`holds_unattended_wake`), so it
+neither meets the limit again nor ends the wait.
 
 The wait is a timer in the running gateway. A restart drops it and the row keeps
 ``reset_at``, so the card offers the button again. The wait holds the chat only
@@ -250,6 +252,26 @@ def armed_resume_iso(slot: Any) -> str | None:
         cancel(slot.key)
         return None
     return datetime.fromtimestamp(armed.resume_at, tz=timezone.utc).isoformat()
+
+
+def holds_unattended_wake(slot: Any, now: float | None = None) -> bool:
+    """Whether an AutoNudge wake must not start a turn in *slot* yet.
+
+    True while the chat ends on a usage-limit row whose reset plus the margin is still
+    ahead, and while a wait armed on that row has not queued its continue. A wake turn
+    then would only meet the same limit, and its start ends the person's armed wait
+    (:meth:`_Armed.holds` counts turns). After the reset the wake runs as usual, so
+    the chat resumes with no button pressed too.
+    """
+    messages = getattr(slot, "messages", None)
+    if not isinstance(messages, list):
+        return False
+    armed = _ARMED.get(slot.key)
+    if armed is not None and not armed.queued and armed.holds(slot):
+        return True
+    reset_at = limit_reset_of(messages)
+    current = time.time() if now is None else now
+    return reset_at is not None and current < reset_at + RESUME_MARGIN_SECS
 
 
 def _may_continue(state: DashboardState, armed: _Armed, slot: Any) -> bool:

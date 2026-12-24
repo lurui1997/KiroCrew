@@ -4,7 +4,8 @@ A spent usage limit (``AcpError.usage_limit``) fails every cycle the same way un
 resets. Charged as one ordinary failed cycle, a 300 s loop spent four more turns, about
 twenty minutes, on the same refusal before the five-cycle stand-down; the service now
 charges such a cycle to the threshold (``notify_cycle_failed(spent_limit=True)``) and the
-loop stands down before its next cycle. The service side and the gate are pinned in
+loop stands down before its next cycle. A limit that names its reset is not charged at
+all: the fire path holds the loop's wakes until it. The service side and the gate are pinned in
 ``test_autonudge_cycle_failures.py``; this file pins the runner's own call site: the
 terminal ``AcpError`` arm passes the tag through. It drives ``_run_chat`` on the slot and
 state builders in ``recovery_l1_chat_runner_helpers.py``.
@@ -12,6 +13,7 @@ state builders in ``recovery_l1_chat_runner_helpers.py``.
 
 from __future__ import annotations
 
+import time
 from unittest.mock import MagicMock, patch
 
 import pytest
@@ -95,3 +97,17 @@ async def test_a_plain_terminal_acp_error_is_not_charged_as_a_spent_limit(tmp_pa
     svc = await _run_cycle(tmp_path, "chat-1-plain", exc)
 
     assert svc.charges == [("chat-1-plain", "loop-1", 3, False)]
+
+
+@pytest.mark.asyncio
+async def test_a_spent_usage_limit_that_names_its_reset_is_not_charged(tmp_path):
+    """A limit whose reset is known is a wait, not a fault. The fire path holds
+    the loop's wakes until the reset, so charging it would only stand the loop down
+    before the reset it is waiting for."""
+    exc = AcpError("You've hit your limit · resets in 2 hours", transient=False)
+    exc.usage_limit = True
+    exc.usage_limit_reset_at = time.time() + 2 * 3600
+
+    svc = await _run_cycle(tmp_path, "chat-1-limit-reset", exc)
+
+    assert svc.charges == []

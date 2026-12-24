@@ -9160,12 +9160,16 @@ clears it (`notify_cycle_landed`). At `_CONSECUTIVE_FAILURE_STANDDOWN_AFTER` (5)
 loop deactivates with `consecutive_failures` and emits `expired`. Like the
 start-failure stop it is system-imposed and re-armable, since the remedy (the backend
 recovering, the tool being fixed) is not something the loop can arrange. A cycle that
-died on a spent usage limit (the error's `usage_limit` tag) charges the whole streak
-at once (`notify_cycle_failed(spent_limit=True)` raises the count to the threshold):
-every cycle before the limit resets fails the same way, so the loop stands down before
-its next cycle, with the same reason and notice, instead of spending four more turns.
-It does not resume by itself at the reset; the person restarts it, as after any other
-stand-down. Every charge is written from a staged copy under the service lock and set
+died on a spent usage limit (the error's `usage_limit` tag) whose reset is known
+(`usage_limit_pause.limit_reset_at`) is not charged: until the reset plus a minute, and
+while the chat's "continue after the reset" wait has not queued its turn, the dashboard
+fire path refuses the loop's wakes as busy (`limit_continue.holds_unattended_wake`), so
+no wake meets the limit again or ends that wait, and the first wake after the reset
+resumes the chat. One whose reset stays unknown charges the whole streak at once
+(`notify_cycle_failed(spent_limit=True)` raises the count to the threshold): every
+cycle fails the same way, so the loop stands down before its next cycle, with the same
+reason and notice, instead of spending four more turns, and the person restarts it, as
+after any other stand-down. Every charge is written from a staged copy under the service lock and set
 on the live loop only once the store took it, so `_timer`, which reads the streak
 without the lock, never sees a refused charge; and the stop re-checks the threshold
 on the live row under the lock that commits it, so a streak a landed turn cleared in

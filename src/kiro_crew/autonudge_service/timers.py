@@ -767,8 +767,9 @@ async def notify_cycle_failed(
     human turn cannot spend the stand-down budget unless it took the loop's steered
     wake, which makes it that cycle.
 
-    *spent_limit* says the fault was a spent usage limit (``AcpError.usage_limit``).
-    Every cycle before the limit resets fails the same way, so one such fault
+    *spent_limit* says the fault was a spent usage limit (``AcpError.usage_limit``)
+    whose reset is unknown; one whose reset is known is not reported at all, since the
+    fire path holds the loop's wakes until it. Every cycle fails the same way, so one such fault
     charges the whole streak: the count goes to the stand-down threshold, and
     ``_timer`` stands the loop down before its next cycle instead of spending four
     more turns to learn the same thing.
