@@ -7,12 +7,16 @@ never collected.
 
 from __future__ import annotations
 
+import os
 import sys
 
 from conftest_guards import per_test_guard
 
 
 def _settle_and_forget_sel_route_clients() -> None:
+    # The claim of the route client is process-wide env: ``cli.main()`` run in a test marks
+    # the process as a non-claimer, and a client a test built names its pid.
+    os.environ.pop("KIROCREW_SEL_CLIENT_PID", None)
     routes_module = sys.modules.get("kiro_crew.apps.sel_routes")
     if routes_module is not None:
         routes_module._written.clear()

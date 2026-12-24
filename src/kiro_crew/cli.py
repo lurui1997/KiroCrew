@@ -497,6 +497,11 @@ def main() -> None:
     sandbox_launch_mark.note()
     os.environ.pop("KIROCREW_SANDBOX_ACTIVE", None)
     os.environ.pop("KIROCREW_SANDBOX_LEVEL", None)
+    # This entrypoint is never the app backend that owns the audit client, so a CLI child
+    # of a backend must not claim it (``apps/sel_client.py``, ``_owns_client``): it keeps the
+    # real writer. An id that is no process id makes the claim someone else's; a claim a
+    # backend already made stays. Not imported from there: that module claims on import.
+    os.environ.setdefault("KIROCREW_SEL_CLIENT_PID", "0")
 
     # Validate KIROCREW_PORT early — fail fast before anything else loads.
     # Range as well as type: an in-range check that lives only in the binder
